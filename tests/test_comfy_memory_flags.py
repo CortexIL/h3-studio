@@ -43,5 +43,13 @@ def test_comfyui_uses_the_allocator_that_gives_its_cache_back():
     assert "--cuda-malloc" not in args
 
 
+def test_comfyui_keeps_room_beyond_its_own_estimate():
+    """With the native allocator a 15-second clip still failed on a 5090: 2.21 GiB
+    requested, 1.47 GiB free, 28.49 GiB allocated. ComfyUI had filled all but its
+    estimate of the clip with weights, and the estimate was short."""
+    args = _comfy_args()
+    assert float(args[args.index("--reserve-vram") + 1]) >= 4
+
+
 def test_the_model_paths_still_reach_comfyui():
     assert "--extra-model-paths-config" in _comfy_args()

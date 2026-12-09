@@ -98,10 +98,19 @@ RAM_HEADROOM_GB = 16
 # CUDA): 19.69 MiB" - 25 GiB live on a 31 GiB card. The other ~17 GiB was freed
 # memory that cudaMallocAsync, which ComfyUI enables by default, keeps in its pool
 # and does not release on an OOM. PyTorch's native allocator frees its cache and
-# retries, so the pool is switched off. Every flag here has to exist in the image's
-# ComfyUI (v0.35.0 has both): an unknown flag stops ComfyUI from starting at all,
-# and so would `--cuda-malloc` beside it, which the image's /start.sh does not pass.
-COMFY_MEMORY_FLAGS = "--disable-dynamic-vram --disable-cuda-malloc"
+# retries, so the pool is switched off.
+# With the native allocator the 15-second clip failed on 2026-12-09 at "Tried to
+# allocate 2.21 GiB ... 1.47 GiB is free ... 28.49 GiB is allocated by PyTorch,
+# and 720.75 MiB is reserved by PyTorch but unallocated": no cache left to blame,
+# the card was full of weights and activations. Estimate-based loading keeps free
+# only what ComfyUI predicts the clip needs (H3's memory_usage_factor) plus a
+# 0.4 GB reserve, and fills the rest with weights. On a long clip that prediction
+# is under a gigabyte short. `--reserve-vram 6` keeps 6 GB more free; that much
+# more of the model streams from RAM, a fraction of a second on steps that take
+# minutes. Every flag here has to exist in the image's ComfyUI (v0.35.0 has them
+# all): an unknown flag stops ComfyUI from starting at all, and so would
+# `--cuda-malloc` beside them, which the image's /start.sh does not pass.
+COMFY_MEMORY_FLAGS = "--disable-dynamic-vram --disable-cuda-malloc --reserve-vram 6"
 
 
 def min_ram_for(cfg: Config) -> int:
