@@ -144,7 +144,13 @@ class RunpodCfg(BaseModel):
     # the higher number - 1.4.7 has the H3 nodes but not the guide, which is why
     # every extend render failed with missing_node_type. Only the tags that name
     # their ComfyUI version are safe to reason about.
-    image: str = "runpod/comfyui:1.3.0-rc.164-comfyuiv0.35.0-cuda12.8"
+    # RunPod deletes release-candidate tags: by 2026-12-09 1.3.0-rc.164 was gone
+    # and every pod start failed with 422 "Container image ... was not found".
+    # 1.4.0 is the oldest release naming the same ComfyUI v0.35.0, and its
+    # /start.sh still appends /workspace/runpod-slim/comfyui_args.txt to
+    # `--listen 0.0.0.0 --port 8188 --enable-cors-header`. Images built after
+    # 2026-11-17 put a password on ComfyUI, which this app does not send.
+    image: str = "runpod/comfyui:1.4.0-comfyuiv0.35.0-cuda12.8"
     # Empty = derived from the image tag. Only override if you know a specific
     # host driver works; leaving it unset entirely lets RunPod place the pod on a
     # machine whose driver is older than the image's torch build, which fails at
