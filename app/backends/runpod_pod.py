@@ -87,30 +87,21 @@ def allowed_cuda_for(image: str) -> list[str]:
 # decoded latents all need somewhere to live.
 RAM_HEADROOM_GB = 16
 
-# ComfyUI's DynamicVRAM (comfy-aimdo) fills the card with weights and grows its
-# pool as sampling needs more. Long clips on a 32 GB 5090 ran it dry: a 15-second
-# clip at 1344x768 failed with "Requested: 5.56 GiB ... Free: 388.25 MiB", and a
-# 15-second Sharp clip at 768x1344 failed with "VRAM grow failed" on every try,
-# with an 8 GB and then a 12 GB `--vram-headroom` alike. Estimate-based loading
-# sizes the weights to the clip before sampling starts instead.
-# That alone still failed the 15-second clip on 2026-11-27: "Currently allocated:
-# 14.21 GiB, Requested: 10.82 GiB, Device limit: 31.36 GiB, Free (according to
-# CUDA): 19.69 MiB" - 25 GiB live on a 31 GiB card. The other ~17 GiB was freed
-# memory that cudaMallocAsync, which ComfyUI enables by default, keeps in its pool
-# and does not release on an OOM. PyTorch's native allocator frees its cache and
-# retries, so the pool is switched off.
-# With the native allocator the 15-second clip failed on 2026-12-09 at "Tried to
-# allocate 2.21 GiB ... 1.47 GiB is free ... 28.49 GiB is allocated by PyTorch,
-# and 720.75 MiB is reserved by PyTorch but unallocated": no cache left to blame,
-# the card was full of weights and activations. Estimate-based loading keeps free
-# only what ComfyUI predicts the clip needs (H3's memory_usage_factor) plus a
-# 0.4 GB reserve, and fills the rest with weights. On a long clip that prediction
-# is under a gigabyte short. `--reserve-vram 6` keeps 6 GB more free; that much
-# more of the model streams from RAM, a fraction of a second on steps that take
-# minutes. Every flag here has to exist in the image's ComfyUI (v0.35.0 has them
-# all): an unknown flag stops ComfyUI from starting at all, and so would
-# `--cuda-malloc` beside them, which the image's /start.sh does not pass.
-COMFY_MEMORY_FLAGS = "--disable-dynamic-vram --disable-cuda-malloc --reserve-vram 6"
+# ComfyUI's DynamicVRAM (comfy-aimdo) moves weights off the card as sampling needs
+# the memory. With it and 8 GB of `--vram-headroom`, the setting from 2026-10-19 to
+# 11-24, 5090s rendered some ninety Sharp clips of 4 to 10 seconds with a start
+# frame. Clips of 12 seconds and more failed ("VRAM grow failed"), with 12 GB of
+# headroom too.
+# Turning DynamicVRAM off on 11-24 did not save the long clips, and it broke the
+# short ones. Estimate-based loading fills the card with weights, leaving only
+# ComfyUI's prediction of what the clip needs, and for H3 that prediction is
+# short. After that no clip of 6 seconds or more rendered on a 5090, with the
+# native allocator (11-27) or 6 GB more reserve (12-09) either: on 12-09 a
+# 7-second clip asked for 2.95 GiB with 2.57 GiB free.
+# So this is the November setting again. A clip over 10 seconds needs the PRO
+# 6000's 96 GB. Every flag here has to exist in the image's ComfyUI (v0.35.0): an
+# unknown flag stops ComfyUI from starting at all.
+COMFY_MEMORY_FLAGS = "--vram-headroom 8"
 
 
 def min_ram_for(cfg: Config) -> int:
