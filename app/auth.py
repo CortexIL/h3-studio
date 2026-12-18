@@ -91,6 +91,18 @@ async def current_user(request: Request) -> dict[str, Any]:
     return user
 
 
+def is_developer(user: dict[str, Any]) -> bool:
+    """May use the Lab: the add-ons still being tried out. Admins always may."""
+    return user["role"] == "admin" or bool(user.get("is_developer"))
+
+
+async def require_developer(
+        user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    if not is_developer(user):
+        raise HTTPException(403, "developers only")
+    return user
+
+
 async def require_admin(
         user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     if user["role"] != "admin":

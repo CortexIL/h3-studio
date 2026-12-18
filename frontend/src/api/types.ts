@@ -12,6 +12,8 @@ export interface Me {
   id: string
   email: string
   role: Role
+  /** May use the Lab: admins always, others when an admin switches it on. */
+  is_developer?: boolean
   avatar_url: string | null
 }
 
@@ -254,6 +256,7 @@ export interface AdminUser {
   id: string
   email: string
   role: Role
+  is_developer?: boolean
   is_active: boolean
   token_version: number
   created_at: string

@@ -29,6 +29,8 @@ export const router = createBrowserRouter([
       { path: 'beta', element: <BetaPage /> },
       // Only admins ever load this chunk.
       { path: 'admin', lazy: async () => ({ Component: (await import('@/features/admin/AdminPage')).AdminPage }) },
+      // Developers only; the server refuses the page to anyone else.
+      { path: 'lab', lazy: async () => ({ Component: (await import('@/features/lab/LabPage')).LabPage }) },
       { path: '*', element: <NotFound /> },
     ],
   },

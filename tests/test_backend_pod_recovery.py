@@ -102,4 +102,5 @@ def test_the_cost_includes_the_container_disk():
     b = RunpodBackend(Config())
     b._started_at = time.time() - 3600
     b._rate_per_hour = 0.99
-    assert b.cost_so_far() == pytest.approx(0.99 + 140 * 0.10 / 730, rel=1e-3)
+    disk = b.cfg.runpod.container_disk_gb
+    assert b.cost_so_far() == pytest.approx(0.99 + disk * 0.10 / 730, rel=1e-3)

@@ -22,7 +22,7 @@ from . import auth
 from . import config as config_mod
 from . import storage as storage_mod
 from .orchestrator import Orchestrator
-from .routes import admin, archive, avatar, projects
+from .routes import admin, archive, avatar, lab, projects
 from .routes import auth as auth_routes
 from .routes import jobs as job_routes
 from .routes import media, status
@@ -144,6 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(media.router)
     app.include_router(archive.router)
     app.include_router(admin.router)
+    app.include_router(lab.router)
     app.include_router(avatar.router)
     app.include_router(projects.router)
 
@@ -175,7 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 user = await auth.session_user(request)
                 if access == "signed-out" and user:
                     return _redirect("/")
-                if access in ("user", "admin") and not user:
+                if access in ("user", "admin", "developer") and not user:
                     path = request.url.path
                     # Where to come back to after signing in. The login page
                     # only honours same-origin paths, so this cannot become an
@@ -183,6 +184,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return _redirect("/login" if path == "/"
                                      else f"/login?next={quote(path)}")
                 if access == "admin" and user["role"] != "admin":
+                    return _redirect("/")
+                if access == "developer" and not auth.is_developer(user):
                     return _redirect("/")
             index = DIST / "index.html"
             if not index.exists():
@@ -206,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.get("/account", include_in_schema=False)(_page("user", "Account · H3 Studio"))
     app.get("/beta", include_in_schema=False)(_page("user", "Beta · H3 Studio"))
     app.get("/admin", include_in_schema=False)(_page("admin", "Admin · H3 Studio"))
+    app.get("/lab", include_in_schema=False)(_page("developer", "Lab · H3 Studio"))
 
     return app
 

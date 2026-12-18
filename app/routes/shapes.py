@@ -41,6 +41,7 @@ def public_user(row: dict[str, Any]) -> dict[str, Any]:
 def me_payload(row: dict[str, Any]) -> dict[str, Any]:
     """Who the signed-in person is, as their own browser sees it."""
     return {"id": row["id"], "email": row["email"], "role": row["role"],
+            "is_developer": row["role"] == "admin" or bool(row.get("is_developer")),
             "avatar_url": avatar_url(row)}
 
 

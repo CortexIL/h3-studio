@@ -164,6 +164,16 @@ export function useEstimate(body: NewJobsBody | null) {
 
 // ---------------- admin ----------------
 
+/** My Lab clips, newest first. Polls fast while any is still moving. */
+export function useLabJobs(enabled = true) {
+  return useQuery({
+    queryKey: keys.lab,
+    queryFn: () => request<{ jobs: Job[] }>('/api/lab/jobs'),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.jobs.some(isActive) ? 3_000 : 20_000),
+  })
+}
+
 export function useAdminUsers() {
   return useQuery({
     queryKey: keys.admin.users,

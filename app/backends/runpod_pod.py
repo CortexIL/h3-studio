@@ -21,10 +21,26 @@ from typing import Any
 import httpx
 
 from ..config import Config
-from ..workflows import SAGE_NODE, build_workflow, normalize_models
+from ..workflows import ADDON_NODES, SAGE_NODE, build_workflow, normalize_models
 from . import JobResult, PodStatus, StatusCallback
 from .comfy import ComfyClient, ComfyError, ipv4_transport
 
+
+# The VDN node pack (Apache-2.0), v1.5.2 - the version whose inputs
+# app/workflows._apply_vdn spells out.
+VDN_NODES_GIT = "https://github.com/Saganaki22/ComfyUI-VDN-H3"
+VDN_NODES_COMMIT = "3eb63496c24ca70faaf8a14b6c75fcb480e34bf1"
+# The 1080p redraw (Lab add-on): rdh9616's Open-H3 Regenerate nodes (Apache-2.0)
+# and the H3 latent upscaler node they call (MIT). Pinned for the same reason.
+# Pure Python on what ComfyUI already ships (av, safetensors, einops).
+ADDON_NODE_PACKS = (
+    ("ComfyUI-VDN-H3", VDN_NODES_GIT, VDN_NODES_COMMIT),
+    ("ComfyUI-Open-H3-Regenerate", "https://github.com/rdh9616/ComfyUI-Open-H3-Regenerate",
+     "46ff77854417ed6d6f99d10ee4430faa7e9e72bf"),
+    ("Comfyui_Minimax_h3_latent_Upscaler",
+     "https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler",
+     "f34cadb19f10fee7e36091b690cac39b4eb40573"),
+)
 log = logging.getLogger("h3studio.runpod")
 
 API = "https://api.runpod.io/v2"
@@ -271,7 +287,9 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         target = f'{stage}/{f.src}'
         # A file that sits elsewhere in its repo is moved into the ComfyUI folder
         # it belongs in, so the presence check above finds it next boot.
-        move = ([f'  mkdir -p "{stage}/{f.dst}" && mv "{stage}/{f.path}" "{target}" '
+        # The file's own folder, not just `dst`: VDN's files sit two folders
+        # deeper (vdn/<checkpoint>/linear_branch/...).
+        move = ([f'  mkdir -p "$(dirname "{target}")" && mv "{stage}/{f.path}" "{target}" '
                  f'|| die "download failed: {name}"'] if f.path and f.path != f.src else [])
         lines += [
             f'if [ -f "{target}" ] && [ "$(stat -c%s "{target}" 2>/dev/null || echo 0)" '
@@ -305,6 +323,17 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         '|| note "KJNodes unavailable, rendering the stock way"',
         'fi',
     ]
+    # The Lab add-ons' nodes: nothing to compile, no requirements of their own.
+    # Pinned, because their graph inputs are spelled out in app/workflows. Best
+    # effort too: without one, only the Lab clips that need it fail, by name.
+    for folder, url, commit in ADDON_NODE_PACKS:
+        lines += [
+            f'if [ -n "$CN" ] && [ ! -d "$CN/{folder}" ]; then',
+            f'  git clone -q {url} "$CN/{folder}" '
+            f'&& git -C "$CN/{folder}" checkout -q {commit} '
+            f'|| note "{folder} unavailable, its Lab add-on will not run on this pod"',
+            'fi',
+        ]
 
     lines += [
         "",
@@ -859,12 +888,13 @@ class RunpodBackend:
         # install, and a stale "yes" would send it a node it cannot load.
         if self._features is None or self._features_pod != self._pod_id:
             found: set[str] = set()
-            try:
-                info = await self._comfy.object_info(SAGE_NODE)   # type: ignore[union-attr]
-                if isinstance(info, dict) and SAGE_NODE in info:
-                    found.add("sage")
-            except Exception as e:
-                log.info("no optional nodes on this pod (%s)", str(e)[:120])
+            for feature, node in {"sage": SAGE_NODE, **ADDON_NODES}.items():
+                try:
+                    info = await self._comfy.object_info(node)   # type: ignore[union-attr]
+                    if isinstance(info, dict) and node in info:
+                        found.add(feature)
+                except Exception as e:
+                    log.info("no %s node on this pod (%s)", feature, str(e)[:120])
             self._features = found
             self._features_pod = self._pod_id
         return self._features

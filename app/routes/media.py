@@ -20,7 +20,7 @@ from .. import storage as storage_mod
 from ..modes import NO_AUDIO_GUIDE
 from ..sinks import (AUDIO_SUFFIXES, audio_track_bytes, clip_names,
                      reference_video_bytes, tail_clip_bytes)
-from ..auth import current_user
+from ..auth import current_user, is_developer
 from ..store import jobs as jobs_store
 from .jobs import _target_project
 from .projects import project_scope
@@ -188,7 +188,7 @@ async def video(job_id: str, request: Request,
                              media_type="video/mp4", headers=headers)
 
 
-def _batch_preset(archive: str, named: str, cfg: Any) -> str:
+def _batch_preset(archive: str, named: str, cfg: Any, developer: bool = False) -> str:
     """The preset a batch job asked for, or this install's default if it asked
     for none.
 
@@ -206,10 +206,10 @@ def _batch_preset(archive: str, named: str, cfg: Any) -> str:
     """
     if not named:
         return cfg.generation.default_preset
-    if named in cfg.generation.presets:
+    if cfg.generation.allows(named, developer):
         return named
     offered = ", ".join(sorted(k for k, p in cfg.generation.presets.items()
-                               if not getattr(p, "hidden", False)))
+                               if not getattr(p, "hidden", False) and not getattr(p, "lab", False)))
     raise HTTPException(400, f"{archive}: no preset called {named!r} on this install - "
                              f"it has {offered}")
 
@@ -283,7 +283,7 @@ async def upload_batch(request: Request, file: UploadFile = File(...),
                 refs.append(key)
             else:
                 missing.append(ref_name)
-        preset = _batch_preset(name, job["preset"], cfg)
+        preset = _batch_preset(name, job["preset"], cfg, is_developer(user))
         mode = batch.without_picture(job["mode"] or cfg.generation.default_mode, refs)
         plans.append((job, refs, preset, mode, _batch_audio(name, job, mode, audios)))
 

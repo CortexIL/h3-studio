@@ -201,6 +201,8 @@ R2V_LORA = {
     # Sharp is a blend of fl2va shortcuts; References gets the 8-step one.
     config_mod.SHARP_LORA:
         "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+    # Pika H3 Flex ships one adapter per checkpoint.
+    config_mod.PIKA_FL2VA: config_mod.PIKA_REF2VA,
 }
 REF_IMAGE_ID = "h3_ref_img_{i}"
 REF_VIDEO_ID = "h3_ref_vid_{i}"
@@ -535,6 +537,87 @@ def upscale_graph(job: dict[str, Any]) -> dict[str, Any]:
     return graph
 
 
+REGEN_PRESET = "lab_regen1080"
+# What a redraw job's prompt starts with (routes/lab.py); the model is given
+# the source clip's own description without it.
+REGEN_PROMPT_PREFIX = "1080p redraw · "
+VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+FL2VA_UNET = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+REF2VA_UNET = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+
+
+def regen_graph(job: dict[str, Any], cfg: Any) -> dict[str, Any]:
+    """NVIDIA's 1080p redraw of a finished 768p clip, sound carried across.
+
+    The clip is encoded, its latent enlarged by the H3 latent upscaler, and
+    then redrawn for three steps with the Open-H3 LoRA on the fl2va model; the
+    ref2va checkpoint lends only its time table. The model sees silence for
+    the sound and the original soundtrack is put back at the end, trimmed to
+    the frames. Graph from rdh9616's "Draft Video" example, prompt writer out.
+    """
+    refs = job.get("ref_images") or []
+    if not refs:
+        raise WorkflowError("a redraw needs the clip it redraws")
+    preset = cfg.generation.preset(job.get("preset"))
+    seed = job.get("seed")
+    if seed is None:
+        seed = random.randint(0, 2**31 - 1)
+    text = str(job.get("prompt") or "")
+    if text.startswith(REGEN_PROMPT_PREFIX):
+        text = text[len(REGEN_PROMPT_PREFIX):]
+
+    def n(cls: str, title: str, **inputs: Any) -> dict[str, Any]:
+        return {"class_type": cls, "_meta": {"title": title}, "inputs": inputs}
+
+    return {
+        "r_load": n("LoadVideo", "Load Video (the clip to redraw)", file=Path(str(refs[0])).name),
+        "r_parts": n("GetVideoComponents", "Get Video Components", video=["r_load", 0]),
+        "r_prep": n("OpenH3RegenPrepareDraft", "Prepare draft", images=["r_parts", 0],
+                    size="768p (1344x768)", max_frames=0, source_fps=["r_parts", 2]),
+        "r_vae": n("VAELoader", "Video VAE", vae_name=VIDEO_VAE),
+        "r_avae": n("VAELoader", "Audio VAE", vae_name=AUDIO_VAE),
+        "r_enc": n("VAEEncode", "Encode draft", pixels=["r_prep", 0], vae=["r_vae", 0]),
+        "r_up": n("OpenH3RegenUpscale", "Latent upscale to 1080p", latent=["r_enc", 0],
+                  model_name=config_mod.REGEN_UPSCALER, resolution="1080p (1920x1080)",
+                  precision="bf16", temporal_chunking=False),
+        "r_lat": n("OpenH3RegenRefineLatent", "Refine latent", latent=["r_up", 0],
+                   audio_mode="silence (reference)", audio_vae=["r_avae", 0]),
+        "r_unet": n("UNETLoader", "Load fl2va", unet_name=FL2VA_UNET, weight_dtype="default"),
+        "r_lora": n("OpenH3RegenLora", "Open-H3 regenerate LoRA", model=["r_unet", 0],
+                    lora_name=config_mod.REGEN_LORA, curve_name=config_mod.REGEN_CURVE,
+                    curve_table=REF2VA_UNET, strength=1.0, curve_strength=1.0,
+                    lora_dtype="bf16"),
+        "r_clip": n("CLIPLoader", "Text encoder", clip_name=TEXT_ENCODER, type="minimax",
+                    device="default"),
+        "r_txt": n("CLIPTextEncode", "Description", text=text[:4000], clip=["r_clip", 0]),
+        "r_gd": n("BasicGuider", "Guider", model=["r_lora", 0], conditioning=["r_txt", 0]),
+        "r_sig": n("OpenH3RegenSigmas", "Redraw steps", steps=preset.steps or 3,
+                   start_sigma=REGEN_START_SIGMA),
+        "r_nz": n("RandomNoise", "Noise", noise_seed=seed),
+        "r_ks": n("KSamplerSelect", "Sampler", sampler_name="euler"),
+        "r_sca": n("SamplerCustomAdvanced", "Redraw", noise=["r_nz", 0], guider=["r_gd", 0],
+                   sampler=["r_ks", 0], sigmas=["r_sig", 0], latent_image=["r_lat", 0]),
+        # The H3 VAE stays connected: past ~10 s at 1080p the fast decoder would
+        # not fit a 32 GB card, and it falls back to the tiled native one.
+        "r_dec": n("OpenH3RegenFastVAEDecode", "Fast decode", samples=["r_sca", 0],
+                   vae_name=config_mod.REGEN_VAE, keep_loaded=False, vae=["r_vae", 0]),
+        "r_fin": n("OpenH3RegenFinish", "Crop to 1080 and trim the sound", images=["r_dec", 0],
+                   frame_count=["r_prep", 1], crop="auto (1088 -> 1080, 2176 -> 2160)",
+                   audio=["r_parts", 1]),
+        "r_video": n("CreateVideo", "Create Video", images=["r_fin", 0], fps=24.0,
+                     audio=["r_fin", 1]),
+        "r_save": n("SaveVideo", "Save Video", video=["r_video", 0],
+                    filename_prefix="video/H3_regen1080", format="auto", codec="auto"),
+    }
+
+
+# Where the redraw starts. 0.909 is NVIDIA's release grid; 0.8 stays closer to
+# the draft (rdh9616's tests).
+REGEN_START_SIGMA = 0.8
+
+
 def build_workflow(job: dict[str, Any], cfg: Any,
                    features: frozenset[str] | set[str] = frozenset()) -> dict[str, Any]:
     """Patch a job's values into the exported ComfyUI template.
@@ -545,6 +628,12 @@ def build_workflow(job: dict[str, Any], cfg: Any,
     """
     mode = without_picture(job.get("mode") or DEFAULT_MODE, job.get("ref_images") or [])
     if mode == "upscale":
+        if job.get("preset") == REGEN_PRESET:
+            if "regen" not in features:
+                raise WorkflowError(
+                    f"this GPU has no {ADDON_NODES['regen']} node, so the 1080p redraw "
+                    "cannot run here - the pod's start-up log says why")
+            return regen_graph(job, cfg)
         return upscale_graph(job)
     graph = _load_template(mode, job)
     preset = controls.effective(cfg.generation.preset(job.get("preset")), job)
@@ -600,11 +689,80 @@ def build_workflow(job: dict[str, Any], cfg: Any,
     if shift is not None:
         _apply_shift(graph, *shift)
 
+    _apply_sampling(graph, preset)
+
+    addon = getattr(preset, "addon", "")
+    if addon:
+        if addon not in features:
+            raise WorkflowError(
+                f"this GPU has no {ADDON_NODES.get(addon, addon)} node, so the "
+                f"{addon} add-on cannot run here - the pod's start-up log says why")
+        if addon == "vdn":
+            if mode == "r2v":
+                raise WorkflowError("VDN is not made for the References model")
+            _apply_vdn(graph)
+
     # Last in the chain: attention is patched on whatever model the sampler reads.
     if "sage" in features:
         _apply_sage(graph)
 
     return graph
+
+
+def _apply_sampling(graph: dict[str, Any], preset: Any) -> None:
+    """An add-on's own sampler, scheduler or fixed noise levels.
+
+    Fixed levels replace the scheduler node in place, under the same id, so
+    every link to it - the sampler's `sigmas` - keeps working.
+    """
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("class_type")
+        if cls == "KSamplerSelect" and getattr(preset, "sampler", ""):
+            node["inputs"]["sampler_name"] = preset.sampler
+        elif cls == "BasicScheduler":
+            if getattr(preset, "sigmas", ""):
+                graph[nid] = {"class_type": "ManualSigmas",
+                              "_meta": {"title": "Fixed noise levels"},
+                              "inputs": {"sigmas": preset.sigmas}}
+            elif getattr(preset, "scheduler", ""):
+                node["inputs"]["scheduler"] = preset.scheduler
+
+
+VDN_NODE_ID = "h3_vdn"
+# The class each add-on needs on the pod; the pod reports a feature once
+# ComfyUI lists the class.
+ADDON_NODES = {"vdn": "ApplyVDNH3", "regen": "OpenH3RegenLora"}
+
+
+def _splice_model_patch(graph: dict[str, Any], nid: str, node: dict[str, Any]) -> bool:
+    """Put a model-in, model-out node in front of every consumer of the model."""
+    source = _model_source(graph)
+    if source is None or nid in graph:
+        return False
+    node["inputs"]["model"] = [source, 0]
+    graph[nid] = node
+    for other, n in graph.items():
+        if other == nid or not isinstance(n, dict):
+            continue
+        for field, value in (n.get("inputs") or {}).items():
+            if field == "model" and is_link(value) and value[0] == source:
+                n["inputs"][field] = [nid, 0]
+    return True
+
+
+def _apply_vdn(graph: dict[str, Any]) -> bool:
+    """VDN's linear attention branch and its own 8-step adapter, merged into the
+    weights (`bypass` renders grainy on this stage, per the node pack)."""
+    return _splice_model_patch(graph, VDN_NODE_ID, {
+        "class_type": ADDON_NODES["vdn"],
+        "_meta": {"title": "VDN (faster steps)"},
+        "inputs": {"vdn_checkpoint": config_mod.VDN_NAME, "apply_turbo_adapter": True,
+                   "strength": 1.0, "lora_mode": "merge", "branch_weights": "auto",
+                   "retain_buffers": "auto", "verbose": False,
+                   "attention_backend": "grouped"},
+    })
 
 
 SAGE_NODE_ID = "h3_sage"
@@ -616,7 +774,7 @@ SAGE_NODE = "PathchSageAttentionKJ"
 
 def _model_source(graph: dict[str, Any]) -> str | None:
     """The node the sampler's consumers currently read their model from."""
-    for candidate in (SHIFT_NODE_ID, LORA_NODE_ID):
+    for candidate in (VDN_NODE_ID, SHIFT_NODE_ID, LORA_NODE_ID):
         if candidate in graph:
             return candidate
     return next((nid for nid, n in graph.items()
@@ -625,21 +783,11 @@ def _model_source(graph: dict[str, Any]) -> str | None:
 
 def _apply_sage(graph: dict[str, Any]) -> bool:
     """Splice the SageAttention patch in front of every consumer of the model."""
-    source = _model_source(graph)
-    if source is None or SAGE_NODE_ID in graph:
-        return False
-    graph[SAGE_NODE_ID] = {
+    return _splice_model_patch(graph, SAGE_NODE_ID, {
         "class_type": SAGE_NODE,
         "_meta": {"title": "Sage Attention"},
-        "inputs": {"model": [source, 0], "sage_attention": "auto"},
-    }
-    for nid, node in graph.items():
-        if nid == SAGE_NODE_ID or not isinstance(node, dict):
-            continue
-        for field, value in (node.get("inputs") or {}).items():
-            if field == "model" and is_link(value) and value[0] == source:
-                node["inputs"][field] = [SAGE_NODE_ID, 0]
-    return True
+        "inputs": {"sage_attention": "auto"},
+    })
 
 
 SHIFT_NODE_ID = "h3_sigma_shift"

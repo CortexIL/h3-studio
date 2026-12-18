@@ -57,6 +57,7 @@ export function AppShell() {
             {t('nav.projects')}
           </NavItem>
           <NavItem to="/beta">{t('nav.beta')}</NavItem>
+          {me?.is_developer ? <NavItem to="/lab">{t('nav.lab')}</NavItem> : null}
           {me?.role === 'admin' ? <NavItem to="/admin">{t('nav.admin')}</NavItem> : null}
         </nav>
         <div className="flex-1" />

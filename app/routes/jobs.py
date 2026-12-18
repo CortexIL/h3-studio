@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import controls
 from .. import storage as storage_mod
-from ..auth import current_user
+from ..auth import current_user, is_developer
 from ..sinks import tail_clip_bytes, video_frame_count
 from ..estimate import estimate_batch
 from .. import effects as effects_mod
@@ -296,7 +296,7 @@ async def add_jobs(body: NewJobs, request: Request,
         raise HTTPException(400, "no prompts given")
     takes = max(1, min(MAX_TAKES, body.count))
     preset = body.preset or cfg.generation.default_preset
-    if preset not in cfg.generation.presets:
+    if not cfg.generation.allows(preset, is_developer(user)):
         raise HTTPException(400, f"unknown preset {preset!r}")
     mode = body.mode or cfg.generation.default_mode
     if mode not in MODES:
@@ -429,7 +429,7 @@ async def patch_job(job_id: str, body: JobPatch, request: Request,
     if body.seconds is not None:
         fields["seconds"] = max(4, min(15, body.seconds))
     if body.preset is not None:
-        if body.preset not in cfg.generation.presets:
+        if not cfg.generation.allows(body.preset, is_developer(user)):
             raise HTTPException(400, f"unknown preset {body.preset!r}")
         fields["preset"] = body.preset
     if body.mode is not None:

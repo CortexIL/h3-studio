@@ -41,6 +41,7 @@ class UserPatch(BaseModel):
     is_active: bool | None = None
     password: str | None = None
     role: str | None = None
+    is_developer: bool | None = None
 
 
 class PolicyBody(BaseModel):
@@ -99,6 +100,8 @@ async def patch_user(user_id: str, body: UserPatch, response: Response,
                 auth.set_cookie(response, response_cookie)
         if body.role is not None:
             await users.set_role(user_id, body.role)
+        if body.is_developer is not None:
+            await users.set_developer(user_id, body.is_developer)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return public_user(await users.by_id(user_id))

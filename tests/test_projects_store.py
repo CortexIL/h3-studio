@@ -89,7 +89,12 @@ async def test_the_migration_puts_old_clips_in_one_project_per_person(db, dsn, t
     await pool_mod.open_pool(dsn)
     async with pool_mod.connection() as conn:
         await pool_mod.migrate(conn)
-    a, b, idle = await _u("a"), await _u("b"), await _u("idle")
+    # Raw rows: users.create speaks today's schema, and this one predates 018.
+    async with pool_mod.connection() as conn:
+        a, b, idle = [(await (await conn.execute(
+            "INSERT INTO users (email, password_hash) VALUES (%s,'x') RETURNING id::text",
+            (f"{n}@h3.local",))).fetchone())["id"] for n in ("a", "b", "idle")]
+        await conn.commit()
     async with pool_mod.connection() as conn:
         for jid, uid in (("a1", a), ("a2", a), ("b1", b)):
             await conn.execute("INSERT INTO jobs (id, user_id, prompt) VALUES (%s,%s,'x')",

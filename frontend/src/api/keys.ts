@@ -10,6 +10,8 @@ export const keys = {
   /** Every page size the feed has loaded, for writing to all of them at once. */
   jobListAll: ['jobs', 'list'] as const,
   job: (id: string) => ['jobs', id] as const,
+  /** Under jobs, so every job mutation's refresh reaches the Lab too. */
+  lab: ['jobs', 'lab'] as const,
   archive: (filters: { q?: string; preset?: string; mode?: string }, project?: string) =>
     ['archive', project ?? null, filters] as const,
   archiveAll: ['archive'] as const,

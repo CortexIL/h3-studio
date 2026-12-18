@@ -21,6 +21,43 @@ SHARP_LORA = ("minimax_h3_fl2v_lightx2v_turbo_4to8step_v0.1-v1.0_768p_v4_step600
               "dareties_fro095_native.safetensors")
 
 
+# VDN (OpenVDN "Video Delta Net", Apache-2.0 code, H3 community licence weights):
+# a second, cheaper attention branch inside every block of the model we already
+# load, plus its own 8-step adapter. The int8 ComfyUI build, made for the same
+# int8 convrot checkpoints as ours. The node pack looks for it in a `vdn` folder
+# beside `loras`, under the folder name below.
+VDN_REPO = "drbaph/vdn-minimax-h3-int8-convrot-comfyui"
+VDN_NAME = "stage-dmd-step-250-int8_convrot_comfyui"
+VDN_FILES = (("model_spec.json", 0.0), ("metadata.json", 0.0),
+             ("linear_branch/config.json", 0.0),
+             ("linear_branch/model_int8_convrot_comfyui.safetensors", 2.3044),
+             ("adapters/default/adapter_config.json", 0.0),
+             ("adapters/default/adapter_model.safetensors", 0.334),
+             ("adapters/turbo/adapter_config.json", 0.0),
+             ("adapters/turbo/adapter_model.safetensors", 0.8515))
+
+
+# Pika H3 Flex (Pika Labs): a post-trained H3 as one LoRA per checkpoint, six
+# fixed noise levels with fresh noise between them (ComfyUI's `lcm` sampler).
+# Comfy-Org's repack of Pika's ComfyUI files, same tensors.
+PIKA_FL2VA = "pika_h3_flex_fl2va_v1_bf16.safetensors"
+PIKA_REF2VA = "pika_h3_flex_ref2va_v1_bf16.safetensors"
+# Pika's knots 1000/750/500/250/100/40/0 after the model's shift 12, as in
+# Comfy-Org's own Flex templates.
+PIKA_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+
+
+# NVIDIA's Open-H3-Regenerate-2K (H3 community licence): redraws a finished
+# 768p clip at 1920x1088 in 3 steps on the fl2va model we already load, then
+# crops to 1920x1080. Run through rdh9616's ComfyUI nodes, which load the full
+# merged LoRA (not the rank-128 SVD repack) and carry the clip's sound across.
+REGEN_REPO = "Efficient-Large-Model/Open-H3-Regenerate-2K"
+REGEN_LORA = "open_h3_regenerate_2k_lora.safetensors"
+REGEN_CURVE = "sharp_curve_branches.safetensors"
+REGEN_VAE = "fast_h3_vae_noncausal_24l.safetensors"
+REGEN_UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+
+
 class WeightFile(BaseModel):
     dst: str
     src: str
@@ -85,6 +122,22 @@ class WeightsCfg(BaseModel):
             # Upscayl ships, loaded by ComfyUI's own upscale nodes.
             WeightFile(repo="fofr/comfyui", src="upscale_models/RealESRGAN_x2.pth",
                        dst="upscale_models", gb=0.067),
+            # ---- Lab add-ons: downloaded on every pod (owner, 2026-12-18), used
+            # only by the developer-only presets marked `lab` below. ----
+            WeightFile(repo=REGEN_REPO, path=f"lora/{REGEN_LORA}", src=f"loras/{REGEN_LORA}",
+                       dst="loras", gb=12.452),
+            WeightFile(repo=REGEN_REPO, path=f"lora/{REGEN_CURVE}", src=f"loras/{REGEN_CURVE}",
+                       dst="loras", gb=1.239),
+            WeightFile(repo=REGEN_REPO, path=f"vae_fast/{REGEN_VAE}", src=f"vae/{REGEN_VAE}",
+                       dst="vae", gb=6.471),
+            WeightFile(repo=REGEN_REPO, path=f"latent_upsampler/{REGEN_UPSCALER}",
+                       src=f"latent_upscale_models/{REGEN_UPSCALER}",
+                       dst="latent_upscale_models", gb=0.691),
+            WeightFile(src=f"loras/{PIKA_FL2VA}", dst="loras", gb=1.96),
+            WeightFile(src=f"loras/{PIKA_REF2VA}", dst="loras", gb=1.96),
+            *[WeightFile(repo=VDN_REPO, path=rel, src=f"vdn/{VDN_NAME}/{rel}", dst="vdn",
+                         gb=gb or 1e-7)   # a few-hundred-byte json
+              for rel, gb in VDN_FILES],
         ]
     )
 
@@ -161,7 +214,8 @@ class RunpodCfg(BaseModel):
     min_ram_gb: int = 0
     # The weights alone are ~56GB and the ComfyUI image is tens of GB more, so
     # 80 left no room: a download that fills the disk fails as "download failed".
-    container_disk_gb: int = 140
+    # 2026-12-18: the Lab add-ons took the weights from ~87 to ~108 GB.
+    container_disk_gb: int = 180
     network_volume_id: str = ""
     data_center_ids: list[str] = Field(default_factory=list)
     # A HuggingFace read token for the weight download. Without one the pod
@@ -224,6 +278,21 @@ class Preset(BaseModel):
     # Reachable only through an action on a finished clip, never from the
     # Quality picker.
     hidden: bool = False
+    # Sampler and scheduler names for KSamplerSelect / BasicScheduler, when an
+    # add-on was tuned with others than the template's res_multistep / simple.
+    sampler: str = ""
+    scheduler: str = ""
+    # An add-on node the pod must have to render this preset ("vdn", ...). A pod
+    # without it fails the clip with a plain reason instead of quietly rendering
+    # the stock way and passing that off as the add-on.
+    addon: str = ""
+    # Fixed noise levels instead of a scheduler (ComfyUI ManualSigmas), for an
+    # add-on trained on exact steps. Overrides `steps` and `scheduler`.
+    sigmas: str = ""
+    # An add-on still being tried out: only developers (and admins) may queue
+    # it, from the Lab page. The routes refuse it to anyone else as if it did
+    # not exist. Lab presets are also hidden, so no ordinary picker lists them.
+    lab: bool = False
 
 
 class GenerationCfg(BaseModel):
@@ -276,6 +345,25 @@ class GenerationCfg(BaseModel):
             "up2x": Preset(width=2688, height=1536, steps=0, hidden=True),
             "hd1080up": Preset(width=2688, height=1536, steps=0,
                                output_width=1920, output_height=1080, hidden=True),
+            # ---- Lab (developers only, from the Lab page) ----
+            # VDN: the same 8 steps as Balanced, each one cheaper. Its own turbo
+            # adapter replaces the shortcut LoRAs (they must not be stacked), the
+            # model's own shift 12/3, and er_sde/beta as in the node pack's own
+            # 8-step example. Blind arena: i2v 1015, t2v 1025 (Balanced 985/1075).
+            # On our pruned checkpoint the pack skips 51 time-conditioning deltas
+            # of the turbo adapter; its author calls that near-neutral.
+            "lab_vdn": Preset(width=1344, height=768, steps=8, sampler="er_sde",
+                              scheduler="beta", addon="vdn", hidden=True, lab=True),
+            # Pika H3 Flex: its own six levels and the lcm sampler, strength 1
+            # (alpha is folded in), the model's own shift - an extra shift node
+            # would move the levels. Never stacked on a turbo LoRA.
+            "lab_pika": Preset(width=1344, height=768, steps=6, lora=PIKA_FL2VA,
+                               sampler="lcm", sigmas=PIKA_SIGMAS, hidden=True, lab=True),
+            # NVIDIA's 1080p redraw of a finished clip (mode "upscale"): 3 Euler
+            # steps from noise level 0.8 - 0.909, NVIDIA's own start, drifted a
+            # fox's face toward a wolf in the node author's tests.
+            "lab_regen1080": Preset(width=1920, height=1088, steps=3, output_width=1920,
+                                    output_height=1080, addon="regen", hidden=True, lab=True),
             # A delivery-size variant of Final; it left the picker (the owner asked
             # for native sizes only) but old rows still resolve.
             "hd720": Preset(width=1344, height=768, steps=30,
@@ -286,6 +374,12 @@ class GenerationCfg(BaseModel):
     # i2v: nearly every job here starts from a reference frame, and a reference
     # silently ignored by a t2v workflow is an expensive mistake.
     default_mode: str = modes.DEFAULT_MODE
+
+    def allows(self, name: str, developer: bool) -> bool:
+        """Whether this caller may queue `name`: it exists, and is not a Lab
+        preset unless they are a developer."""
+        p = self.presets.get(name)
+        return p is not None and (developer or not p.lab)
 
     def preset(self, name: str | None) -> Preset:
         return self.presets.get(name or self.default_preset) or Preset()

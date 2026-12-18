@@ -192,6 +192,38 @@ export function useUpscale() {
   })
 }
 
+// ---------------- lab ----------------
+
+export interface LabCompareBody {
+  prompt: string
+  image: string | null
+  seconds: number
+  versions: string[]
+  keep_audio: boolean
+}
+
+export function useLabCompare() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: LabCompareBody) =>
+      request<{ run: string; created: string[]; seed: number }>('/api/lab/compare', { method: 'POST', json: body }),
+    onSuccess: (r) => toast.success(tn('toast.addedOne', 'toast.addedMany', r.created.length)),
+    onError: toastError,
+    onSettled: () => refreshJobs(qc),
+  })
+}
+
+export function useLabRedraw() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) =>
+      request<{ run: string; created: string[] }>(`/api/lab/redraw/${id}`, { method: 'POST', json: { with_enlarge: true } }),
+    onSuccess: (r) => toast.success(tn('toast.addedOne', 'toast.addedMany', r.created.length)),
+    onError: toastError,
+    onSettled: () => refreshJobs(qc),
+  })
+}
+
 /** As many ids as one request may carry, for the calls that take a selection. */
 const BULK_CHUNK = 200
 
@@ -469,7 +501,7 @@ export function useCreateUser() {
 export function useUpdateUser() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, ...patch }: { id: string; is_active?: boolean; password?: string; role?: Role }) =>
+    mutationFn: ({ id, ...patch }: { id: string; is_active?: boolean; password?: string; role?: Role; is_developer?: boolean }) =>
       request<AdminUser>(`/api/admin/users/${id}`, { method: 'PATCH', json: patch }),
     onSettled: () => void qc.invalidateQueries({ queryKey: keys.admin.users }),
   })

@@ -149,6 +149,21 @@ async def list_for(user_id: str, limit: int = FEED_LIMIT, *,
     return [_shape(r) for r in rows]
 
 
+# What every Lab clip's label starts with (routes/lab.py): "Lab 3f9c · VDN".
+LAB_LABEL = "Lab "
+
+
+async def lab_for(user_id: str, limit: int = 120) -> list[dict[str, Any]]:
+    """This user's own Lab clips, newest first - never anyone else's."""
+    async with connection() as conn:
+        rows = await (await conn.execute(
+            f"SELECT {COLUMNS} FROM jobs WHERE user_id=%s AND label LIKE %s"
+            " AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT %s",
+            (user_id, LAB_LABEL + "%", max(1, min(500, limit)))
+        )).fetchall()
+    return [_shape(r) for r in rows]
+
+
 async def feed_counts_for(user_id: str, *,
                           project_id: str | None = None) -> dict[str, int]:
     """How much work this user has, in the four words the studio's filters use.

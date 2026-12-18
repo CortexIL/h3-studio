@@ -1,4 +1,4 @@
-import { KeyRound, Loader2, MoreHorizontal, Shield, ShieldOff, UserCheck, UserPlus, UserX, Wand2, WifiOff } from 'lucide-react'
+import { FlaskConical, KeyRound, Loader2, MoreHorizontal, Shield, ShieldOff, UserCheck, UserPlus, UserX, Wand2, WifiOff } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 
@@ -268,6 +268,16 @@ export function UsersTab() {
       action: () => update.mutateAsync({ id: u.id, role }).then(() => void toast.success(t(role === 'admin' ? 'admin.nowAdmin' : 'admin.nowUser', { email: u.email }))),
     })
 
+  // Not confirmed: it only shows or hides the Lab, and is undone the same way.
+  const changeDeveloper = (u: AdminUser, on: boolean) =>
+    update.mutate(
+      { id: u.id, is_developer: on },
+      {
+        onSuccess: () => toast.success(t(on ? 'admin.nowDeveloper' : 'admin.noLongerDeveloper', { email: u.email })),
+        onError: (err) => toast.error(errorMessage(err)),
+      },
+    )
+
   const changeActive = (u: AdminUser, active: boolean) => {
     if (active) {
       update.mutate(
@@ -348,6 +358,11 @@ export function UsersTab() {
                     <Badge variant="outline" className={u.role === 'admin' ? 'border-primary/40 text-primary' : undefined}>
                       {t(u.role === 'admin' ? 'admin.roleAdminShort' : 'admin.roleUserShort')}
                     </Badge>
+                    {u.role !== 'admin' && u.is_developer ? (
+                      <Badge variant="outline" className="ms-1 border-info/40 text-info">
+                        {t('admin.developerShort')}
+                      </Badge>
+                    ) : null}
                   </TableCell>
                   <TableCell>
                     <span className="inline-flex items-center gap-1.5">
@@ -384,6 +399,11 @@ export function UsersTab() {
                           </DropdownMenuItem>
                         ) : (
                           <>
+                            {u.role !== 'admin' ? (
+                              <DropdownMenuItem onSelect={() => changeDeveloper(u, !u.is_developer)}>
+                                <FlaskConical /> {t(u.is_developer ? 'admin.developerOff' : 'admin.developerOn')}
+                              </DropdownMenuItem>
+                            ) : null}
                             {u.role === 'admin' ? (
                               <DropdownMenuItem onSelect={() => changeRole(u, 'user')}>
                                 <ShieldOff /> {t('admin.makeUserItem')}

@@ -26,7 +26,7 @@ _DUMMY_HASH = _ph.hash("a-password-that-is-never-anyone-s")
 
 MIN_PASSWORD = 8
 
-PUBLIC_COLUMNS = ("id::text AS id, email, role, is_active, token_version, created_at,"
+PUBLIC_COLUMNS = ("id::text AS id, email, role, is_developer, is_active, token_version, created_at,"
                   " avatar_key, last_seen_at, active_since, last_action_at")
 
 # How long a silence has to be before coming back counts as a new stretch of use
@@ -186,6 +186,12 @@ async def set_role(user_id: str, role: str) -> None:
         raise ValueError(f"unknown role {role!r}")
     async with connection() as conn:
         await conn.execute("UPDATE users SET role=%s WHERE id=%s", (role, user_id))
+        await conn.commit()
+
+
+async def set_developer(user_id: str, on: bool) -> None:
+    async with connection() as conn:
+        await conn.execute("UPDATE users SET is_developer=%s WHERE id=%s", (on, user_id))
         await conn.commit()
 
 
