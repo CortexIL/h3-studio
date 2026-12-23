@@ -12,6 +12,8 @@ authorization.
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 import logging
 import re
 import uuid
@@ -81,6 +83,17 @@ class S3Storage:
             except ClientError as e:
                 raise ObjectMissing(key) from e
         return await asyncio.to_thread(_go)
+
+    async def checkpoint(self, key: str) -> bytes | None:
+        """An outage must never look like a missing take and start another render."""
+        def read():
+            try:
+                return self._c.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                raise
+        return await asyncio.to_thread(read)
 
     async def head(self, key: str) -> dict[str, Any] | None:
         def _go() -> dict[str, Any] | None:
@@ -155,9 +168,25 @@ class LocalStorage:
         def _go() -> int:
             path = self._path(key)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            # A crash while writing must leave either the last complete file
+            # or no object, never a partial video under a published key.
+            fd, name = tempfile.mkstemp(dir=path.parent, suffix=".partial")
+            try:
+                with os.fdopen(fd, "wb") as dst:
+                    dst.write(data)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
             return len(data)
         return await asyncio.to_thread(_go)
+
+    async def checkpoint(self, key: str) -> bytes | None:
+        try:
+            return await asyncio.to_thread(self._path(key).read_bytes)
+        except FileNotFoundError:
+            return None
 
     async def get(self, key: str) -> bytes:
         def _go() -> bytes:

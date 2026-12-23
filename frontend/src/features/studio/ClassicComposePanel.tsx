@@ -1,4 +1,4 @@
-import { ArrowRight, Loader2, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Loader2, Sparkles } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { toast } from 'sonner'
 
@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils'
 import { EstimateLine, ExtendSlot, FrameSlot, RefTiles } from './ComposePanel'
 import { BLOCK_KEY, CLASSIC_MODES, CLASSIC_PRESET_ORDER, classicBlockedBy, classicPayload } from './classic'
 import { SECONDS, TAKES, clipCount, draftOf, tilesUsedBy, useCompose } from './composeStore'
+import { CreateHeader } from './CreateHeader'
 import { useFilePaste, useReferenceUploads } from './useReferenceUploads'
 
 /** The Create panel as it was before the beta, on today's store and API.
@@ -104,21 +105,7 @@ export function ClassicComposePanel() {
       onDragLeave={() => setDragDepth((d) => Math.max(0, d - 1))}
       onDrop={onDrop}
     >
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
-        <h2 className="text-sm font-semibold">{t('compose.title')}</h2>
-        <div className="flex-1" />
-        <Button variant="outline" size="sm" onClick={() => s.setSequence('minute')}>
-          <Sparkles className="size-4" />{t('seq.open')}
-        </Button>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-8" onClick={clear} aria-label={t('compose.clearForm')}>
-              <X className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t('compose.clearTip')}</TooltipContent>
-        </Tooltip>
-      </header>
+      <CreateHeader onClear={clear} disabled={add.isPending} />
 
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">
         <div className="grid gap-2">

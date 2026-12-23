@@ -874,6 +874,9 @@ class RunpodBackend:
 
     # ---------- inference ----------
 
+    async def memory_snapshot(self) -> dict[str, int]:
+        return await self._comfy.memory_snapshot() if self._comfy else {}
+
     async def upload_image(self, data: bytes, name: str) -> str:
         if not self._comfy:
             raise RuntimeError("pod not ready")
@@ -911,7 +914,13 @@ class RunpodBackend:
             "MiniMaxH3AddGuide": {"positive", "latent", "vae", "audio_vae", "image", "audio", "frame_idx"},
             "LoadVideo": {"file"}, "GetVideoComponents": {"video"},
         }
-        if style == "frame":
+        if style in ("repair", "repair_audio"):
+            nodes = {"MiniMaxH3ImageToVideo": {"prompt", "vae", "clip", "first_frame", "last_frame"},
+                     "LoadImage": {"image"}}
+            if style == "repair_audio":
+                nodes.update({"LoadAudio": {"audio"},
+                              "MiniMaxH3AddGuide": {"positive", "latent", "audio_vae", "audio", "frame_idx"}})
+        elif style == "frame":
             nodes = {"MiniMaxH3ImageToVideo": {"prompt", "vae", "clip", "first_frame"},
                      "LoadImage": {"image"}}
         elif style == "reference":

@@ -62,6 +62,17 @@ class ComfyClient:
         except Exception:
             return False
 
+    async def memory_snapshot(self) -> dict[str, int]:
+        """Return only numeric memory counters from the current Comfy process."""
+        res = await self._http.get(f"{self.endpoint}/system_stats", timeout=2.0)
+        res.raise_for_status()
+        stats = res.json()
+        gpu = next((d for d in stats.get("devices", []) if d.get("type") == "cuda"), {})
+        host = stats.get("system", {})
+        return {key: val for data, fields in ((gpu, ("vram_free", "vram_total")),
+                                              (host, ("ram_free", "ram_total")))
+                for key in fields if type(val := data.get(key)) is int and val >= 0}
+
     async def object_info(self, node: str | None = None) -> dict[str, Any]:
         """Used to verify the H3 nodes actually exist before queueing anything."""
         url = f"{self.endpoint}/object_info" + (f"/{node}" if node else "")

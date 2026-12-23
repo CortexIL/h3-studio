@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .sinks import GUIDE_FPS as FPS, OVERLAP_FRAMES as OVERLAP
+from . import controls
 
 log = logging.getLogger("h3studio.sequence")
 
@@ -22,12 +23,47 @@ PLANS = {60: (10, 10, 10, 10, 10, 10, 6), 9: (5, 5)}
 LENGTHS = {"minute": 60, "preview": 9}
 RATE = 48000
 SAMPLES = RATE // FPS
+QUALITIES = ("turbo", "balanced", "sharp", "final")
+
+
+def render_size(width: int | None, height: int | None) -> dict:
+    """Keep delivery dimensions on the job. H3 needs a 32-pixel sampling grid."""
+    if width is None and height is None:
+        return {}
+    if not width or not height or min(width, height) < controls.SIZE[0] or width % 2 or height % 2:
+        raise ValueError("Choose two even dimensions of at least 256 pixels")
+    w, h = ((n + 31) // 32 * 32 for n in (width, height))
+    controls.validate(None, None, None, w, h)
+    return {"width": w, "height": h}
+
+
+def output_filter(job: dict, index: int, *, anchor: bool = False) -> str:
+    """Conform imported media without stretching, and trim only model grid padding."""
+    w, h = job.get("width"), job.get("height")
+    if not w or not h:
+        return ""
+    grid = render_size(w, h)
+    inserted = job.get("sequence_board") and board_steps(job["sequence_board"])[index]["preset"] is None
+    if inserted:
+        fit = (f",scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        if anchor:
+            fit += f",pad={grid['width']}:{grid['height']}:(ow-iw)/2:(oh-ih)/2"
+        return fit
+    if not anchor and (w, h) != (grid["width"], grid["height"]):
+        return f",crop={w}:{h}"
+    return ""
+
+
+def source_dimensions(png: bytes) -> dict:
+    # PNG IHDR contains display dimensions after EXIF / video rotation.
+    return {"width": int.from_bytes(png[16:20], "big"), "height": int.from_bytes(png[20:24], "big")}
 
 
 def take_preset(preset: str | None, style: str | None, index: int) -> str:
     """Use the same adapter/step choice for dispatch and cost estimation."""
-    if preset == "turbo":
-        return "turbo"  # R2V has its own 4-step adapter, chosen in build_workflow.
+    if preset in ("turbo", "balanced", "final"):
+        return preset
     return "balanced" if index and style == "reference" else "sharp"
 
 
@@ -69,8 +105,79 @@ def visible_frames(plan, seconds: int, style: str | None = None) -> list[int]:
     return counts
 
 
+def board_steps(board: list[dict]) -> list[dict]:
+    """Lock cuts at scene boundaries. Clip steps use existing footage, never a GPU."""
+    steps = []
+    for scene, row in enumerate(board):
+        seconds = row["seconds"]
+        is_clip = row["kind"] == "clip"
+        take = seconds if is_clip else row["take"]
+        count = (seconds + take - 1) // take
+        # Spread short tails across the scene instead of ending on a 1-frame beat.
+        for i in range(count):
+            visible = seconds // count + int(i < seconds % count)
+            steps.append(dict(scene=scene, number=i+1, count=count, visible=visible,
+                              length=visible if is_clip else max(8, visible),
+                              preset=None if is_clip else row["preset"],
+                              source=row.get("source") if i == 0 else None))
+    return steps
+
+
+def next_render(board: list[dict] | None, index: int) -> int:
+    if board:
+        steps = board_steps(board)
+        while index < len(steps) and steps[index]["preset"] is None:
+            index += 1
+    return index
+
+
+def job_counts(job: dict) -> list[int]:
+    if job.get("sequence_board"):
+        return [step["visible"] * FPS for step in board_steps(job["sequence_board"])]
+    return visible_frames(job["sequence_plan"], job["seconds"], job.get("sequence_style"))
+
+
+def input_key(job: dict, index: int) -> str:
+    token = (job.get("sequence_fixes") or {}).get(str(index))
+    if token:
+        return repair_key(job, token)
+    if job.get("sequence_board"):
+        step = board_steps(job["sequence_board"])[index]
+        if step["preset"] is None:
+            return step["source"]
+    return part_key(job, index)
+
+
 def part_key(job: dict, index: int) -> str:
     return f"sequences/{job['user_id']}/{job['id']}/{index}.mp4"
+
+
+def repair_key(job: dict, token: str) -> str:
+    return f"sequences/{job['user_id']}/{job['id']}/repair-{token}.mp4"
+
+
+def repair_running(job: dict) -> bool:
+    return (job.get("sequence_repair") or {}).get("state") == "running"
+
+
+def part_offset(job: dict, index: int) -> int:
+    return overlap(job.get("sequence_style")) if index else 0
+
+
+def repairable(job: dict, index: int) -> bool:
+    done = job.get("sequence_done") or 0
+    # Never change the predecessor of the current take or a user's inserted clip.
+    return (job.get("status") in ("queued", "running")
+            and 0 < index < done - 1 and done < len(job["sequence_plan"])
+            and not (job.get("sequence_board") and
+                     board_steps(job["sequence_board"])[index]["preset"] is None))
+
+
+def repair_settings(job: dict, index: int) -> tuple[int, str]:
+    duration = max(4, (job_counts(job)[index] + FPS - 1) // FPS)
+    preset = (board_steps(job["sequence_board"])[index]["preset"]
+              if job.get("sequence_board") else job.get("preset"))
+    return duration, preset if preset in QUALITIES else "sharp"
 
 
 def direction(job: dict) -> str:
@@ -78,6 +185,15 @@ def direction(job: dict) -> str:
     i = job["sequence_done"]
     plan = job["sequence_plan"]
     story = job["prompt"].strip()
+    if board := job.get("sequence_board"):
+        step = board_steps(board)[i]
+        action = job["sequence_scenes"][step["scene"]]
+        anchor = ("Start with the supplied image and follow its framing."
+                  if step["source"] else "Continue the motion of the preceding shot."
+                  if i else "Establish the setting.")
+        return (f"Scene {step['scene']+1}, take {step['number']} of {step['count']}. "
+                f"{anchor} Show {step['visible']}s of new action without replaying earlier beats. "
+                f"No captions or titles. {action}\nVisual continuity: {story}")
     beats = [s.strip() for s in re.split(
         r"(?:\s*->\s*|\s*→\s*|\s*\n+\s*|[,.;]\s+(?:then|finally|after that|ואז|לבסוף)\s+)",
         story, flags=re.I) if s.strip()]
@@ -137,12 +253,16 @@ def _probe(path: Path) -> tuple[int, int, int, bool]:
             any(s["codec_type"] == "audio" for s in streams))
 
 
-def check_take(data: bytes, seconds: int) -> None:
+def check_take(data: bytes, seconds: int, width: int | None = None, height: int | None = None) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "part.mp4"
         path.write_bytes(data)
-        if _probe(path)[0] < seconds * FPS:
+        frames, w, h, _ = _probe(path)
+        if frames < seconds * FPS:
             raise ValueError("H3 returned a truncated take")
+        grid = render_size(width, height)
+        if grid and (w, h) != (grid["width"], grid["height"]):
+            raise ValueError("H3 returned a take with unexpected dimensions")
 
 
 def _identity(data: bytes) -> bytes:
@@ -182,23 +302,51 @@ def opening_png(data: bytes, *, video: bool) -> bytes:
         return _frame(src, int(raw.strip()), args)
 
 
-def _frame(src: Path, end: int, options: list[str] | None = None) -> bytes:
+def normalize_clip(data: bytes, portrait: bool | None, *, source_size: dict | None = None) -> tuple[bytes, int]:
+    """Conform an inserted scene once, before any paid work. Never stretch its aspect."""
+    w, h = (768, 1344) if portrait else (1344, 768)
+    # New clients keep a reusable insert. The first clip never binds the
+    # remaining uploads to its shape, and the user can change the output later.
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2" if portrait is not None else
+          "scale='min(iw,2048)':'min(ih,2048)':force_original_aspect_ratio=decrease:force_divisible_by=2")
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp) / "input", Path(tmp) / "scene.mp4"
+        src.write_bytes(data)
+        options = ["-v", "error", "-protocol_whitelist", "file,pipe",
+                   "-format_whitelist", "mov,matroska,webm", "-threads", "2"]
+        if source_size is not None:
+            # Measure the original displayed frame before scaling for storage.
+            source_size.update(source_dimensions(_frame(src, 1, options)))
+        _run("ffmpeg", *options, "-i", str(src),
+             "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
+             "-vf", f"fps={FPS},{vf},setsar=1",
+             "-t", "601", "-c:v", "libx264", "-threads", "3", "-preset", "veryfast",
+             "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", str(RATE),
+             "-ac", "2", "-fs", "268435456", str(dst), timeout=600)
+        frames, _, _, _ = _probe(dst)
+        if not FPS <= frames <= 600 * FPS or dst.stat().st_size >= 256 * 1024 * 1024:
+            raise ValueError("Scene duration or size out of range")
+        return dst.read_bytes(), frames // FPS
+
+
+def _frame(src: Path, end: int, options: list[str] | None = None, vf: str = "") -> bytes:
     """Read the last frame of [0, end). Never include unused H3 grid padding."""
     if end < 1:
         raise ValueError("No retained frame")
     image = _run("ffmpeg", *(options or ["-v", "error"]), "-i", str(src),
-                 "-map", "0:V:0", "-vf", f"trim=start_frame={end-1}:end_frame={end}",
+                 "-map", "0:V:0", "-vf", f"trim=start_frame={end-1}:end_frame={end}{vf}",
                  "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-", timeout=300)
     if not image.startswith(b"\x89PNG"):
         raise ValueError("Could not extract the previous frame")
     return image
 
 
-def retained_frame(data: bytes, end: int) -> bytes:
+def retained_frame(data: bytes, end: int, vf: str = "") -> bytes:
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "take.mp4"
         src.write_bytes(data)
-        return _frame(src, end)
+        return _frame(src, end, vf=vf)
 
 
 def _anchor(data: bytes, end: int, *, still: bool = False) -> tuple[bytes, bytes | None]:
@@ -233,16 +381,27 @@ async def prepare(job: dict, store: Any, backend: Any) -> dict:
             "seed": (int(job["seed"]) + i) % (2**63)}
     style = job.get("sequence_style")
     part["preset"] = take_preset(job.get("preset"), style, i)
+    part.update(render_size(job.get("width"), job.get("height")))
     prefix = f"h3-{job['id']}-{i}-{secrets.token_hex(4)}"
+    if board := job.get("sequence_board"):
+        step = board_steps(board)[i]
+        if step["preset"] is None:
+            raise ValueError("An existing clip cannot be rendered")
+        part["preset"] = step["preset"]
+        part.pop("sequence_board", None)
+        if step["source"]:
+            png = await backend.upload_image(await store.get(step["source"]), prefix + ".png")
+            part.update(mode="i2v", ref_images=[png], keyframes=[])
+            return part
     if not i and job.get("ref_images"):
         opening = await store.get(job["ref_images"][0])
         png = await backend.upload_image(opening, prefix + ".png")
         part.update(mode="i2v", ref_images=[png])
     elif i:
-        last = await store.get(part_key(job, i-1))
-        end = visible_frames(plan, job["seconds"], style)[i-1] + (overlap(style) if i > 1 else 0)
+        last = await store.get(input_key(job, i-1))
+        end = job_counts(job)[i-1] + (overlap(style) if i > 1 else 0)
         if style == "frame":
-            picture = await asyncio.to_thread(retained_frame, last, end)
+            picture = await asyncio.to_thread(retained_frame, last, end, output_filter(job, i-1, anchor=True))
             png = await backend.upload_image(picture, prefix + ".png")
             part.update(mode="i2v", ref_images=[png], keyframes=[])
             return part
@@ -265,21 +424,27 @@ async def prepare(job: dict, store: Any, backend: Any) -> dict:
     return part
 
 
-def _batch(files, counts, offset, audio, dst, size, style=None):
+def _batch(files, counts, offset, audio, dst, size, style=None, job=None):
     """Bound concurrent decoders and filter graph size even at 85 takes."""
     args = ["ffmpeg", "-v", "error", "-filter_complex_threads", "2"]
     stages, links = [], []
     for i, (path, n) in enumerate(zip(files, counts, strict=True)):
         frames, w, h, sound = _probe(path)
-        if size and size != (w, h):
+        fit = output_filter(job, i + offset) if job else ""
+        actual = (job["width"], job["height"]) if fit else (w, h)
+        if job and job.get("width") and not fit.startswith(",scale="):
+            grid = render_size(job["width"], job["height"])
+            if (w, h) != (grid["width"], grid["height"]):
+                raise ValueError("H3 returned an unexpected canvas")
+        if size and size != actual:
             raise ValueError("H3 changed resolution between takes")
-        size = (w, h)
+        size = actual
         args += ["-threads", "2", "-i", str(path)]
         start = overlap(style) if i + offset else 0
         if frames < start + n or n <= 0:
             raise ValueError("Incomplete H3 take")
         stages.append(f"[{i}:v]trim=start_frame={start}:end_frame={start+n},"
-                      f"setpts=N/({FPS}*TB),setsar=1[v{i}]")
+                      f"setpts=N/({FPS}*TB){fit},setsar=1[v{i}]")
         links.append(f"[v{i}]")
         if audio:
             src = (f"[{i}:a]aresample={RATE},aformat=channel_layouts=stereo,apad"
@@ -297,9 +462,9 @@ def _batch(files, counts, offset, audio, dst, size, style=None):
     return size
 
 
-def _join(files: list[Path], seconds: int, audio: bool, plan, style=None) -> bytes:
+def _join(files: list[Path], seconds: int, audio: bool, plan, style=None, counts=None, job=None) -> bytes:
     """Encode groups once, concatenate without video re-encoding or AAC priming at seams."""
-    counts = visible_frames(plan, seconds, style)
+    counts = counts if counts is not None else visible_frames(plan, seconds, style)
     if len(files) != len(counts):
         raise ValueError("Missing sequence input")
     folder = files[0].parent
@@ -307,7 +472,7 @@ def _join(files: list[Path], seconds: int, audio: bool, plan, style=None) -> byt
     for start in range(0, len(files), 5):
         group = folder / f"group-{start}.mov"
         spans = counts[start:start+5]
-        size = _batch(files[start:start+5], spans, start, audio, group, size, style)
+        size = _batch(files[start:start+5], spans, start, audio, group, size, style, job)
         entries.extend([f"file '{group.name}'", f"duration {sum(spans)/FPS:.9f}"])
     listing = folder / "groups.txt"
     listing.write_text("\n".join(entries) + "\n", encoding="ascii")
@@ -328,14 +493,19 @@ async def assemble(job: dict, store: Any) -> bytes:
         paths = []
         for i in range(len(job["sequence_plan"])):
             path = Path(tmp) / f"{i}.mp4"
-            await asyncio.to_thread(path.write_bytes, await store.get(part_key(job, i)))
+            await asyncio.to_thread(path.write_bytes, await store.get(input_key(job, i)))
             paths.append(path)
         return await asyncio.to_thread(_join, paths, job["seconds"],
                                        job["keep_audio"] is not False, job["sequence_plan"],
-                                       job.get("sequence_style"))
+                                       job.get("sequence_style"), job_counts(job), job)
 
 
 async def cleanup(job: dict, store: Any) -> None:
+    for token in (job.get("sequence_fixes") or {}).values():
+        try:
+            await store.delete(repair_key(job, token))
+        except Exception:
+            log.warning("Could not remove repair for %s", job["id"], exc_info=True)
     for i in range(job.get("sequence_done") or 0):
         try:
             await store.delete(part_key(job, i))

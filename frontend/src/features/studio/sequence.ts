@@ -1,10 +1,48 @@
-import type { Job } from '@/api/types'
+import type { BoardItem, Job } from '@/api/types'
+
+export const qualities = { turbo: 'Quick', balanced: 'Balanced', sharp: 'Sharp', final: 'Best' } as const
+export type Quality = keyof typeof qualities
+export const speeds = Object.keys(qualities) as Quality[]
+export const qualityName = (q: Quality) => qualities[q].toLowerCase()
+export function readQuality(v: unknown): Quality | undefined {
+  return speeds.find(key => key === v || qualityName(key) === v)
+}
+export interface CanvasSize { width: number; height: number }
+export const sizes = ['1344x768','1280x720','1920x1080','1024x576','1024x768','768x768','1024x1024','1344x576','960x768']
+export function parseSize(id?: string): CanvasSize | undefined {
+  const m = id?.match(/^(\d{3,4})x(\d{3,4})$/)
+  if (m) return { width: Number(m[1]), height: Number(m[2]) }
+}
+export const align = (n: number) => Math.ceil(n / 32) * 32
+export function validSize(size?: CanvasSize): size is CanvasSize {
+  return !!size && [size.width, size.height].every(n => Number.isInteger(n) && n >= 256 && n <= 2048 && n%2 === 0)
+    && align(size.width) * align(size.height) <= 1920 * 1088
+}
+export function outputSize(d: SequenceDraft, portrait: boolean): CanvasSize | undefined {
+  if (d.resolution === 'source') {
+    if (!d.simple && d.board) return d.board[0]?.source ? d.board[0].sourceSize : undefined
+    return d.opening ? d.openingSize : undefined
+  }
+  return parseSize(d.resolution ?? (portrait ? '768x1344' : '1344x768'))
+}
+
+export interface BoardRow extends BoardItem {
+  text: string
+  file?: string
+  available?: number
+  sourceSize?: CanvasSize
+}
 
 export interface SequenceDraft {
+  board?: BoardRow[]
+  simple?: boolean
   duration: number
   take: number
   lengths: number[]
-  quality: 'sharp' | 'turbo'
+  quality: Quality
+  resolution?: string
+  advanced?: boolean
+  openingSize?: CanvasSize
   style: 'frame' | 'extend' | 'reference'
   opening?: string | null
   scripted: boolean
@@ -16,16 +54,19 @@ export const defaults: SequenceDraft = {
   duration: 60, take: 10, lengths: [], quality: 'sharp', style: 'frame', opening: null, scripted: false, count: 3, scenes: [],
 }
 
-export function fromSequence(job: Pick<Job, 'seconds' | 'sequence_plan' | 'sequence_scenes' | 'sequence_style' | 'ref_images' | 'preset'>): SequenceDraft {
-  const preview = job.sequence_plan?.[0] === 5
+export function fromSequence(job: Pick<Job, 'seconds' | 'sequence_plan' | 'sequence_scenes' | 'sequence_style' | 'ref_images' | 'preset' | 'sequence_board'> & Partial<Pick<Job, 'width' | 'height'>>): SequenceDraft {
+  const preview = !job.sequence_board && job.sequence_plan?.[0] === 5
   const lengths = preview ? [] : (job.sequence_plan ?? []).filter((n) => n >= 8)
   return {
     ...defaults,
+    board: job.sequence_board?.map((r, i) => ({ ...r, text: job.sequence_scenes?.[i] ?? '',
+      available: r.kind === 'clip' ? r.seconds : undefined })),
     duration: preview ? 60 : job.seconds,
-    take: lengths[0] ?? 10,
-    lengths,
+    take: job.sequence_board ? 10 : lengths[0] ?? 10,
+    lengths: job.sequence_board ? [] : lengths,
     style: job.sequence_style ?? 'extend',
-    quality: job.preset === 'turbo' ? 'turbo' : 'sharp',
+    quality: readQuality(job.preset) ?? 'sharp',
+    resolution: job.width && job.height ? job.width+'x'+job.height : undefined,
     opening: job.ref_images[0] ?? null,
     scripted: !!job.sequence_scenes?.length,
     count: job.sequence_scenes?.length || 3,
@@ -70,7 +111,7 @@ export function timeline(draft: Pick<SequenceDraft, 'duration' | 'take' | 'lengt
   return { seconds, plan, visible, ranges, overlap }
 }
 
-export function grokPrompt(timing: ReturnType<typeof timeline>, idea: string, hasOpening = false) {
+export function scriptTemplate(timing: ReturnType<typeof timeline>, idea: string, hasOpening = false) {
   const { seconds, plan, ranges } = timing
   return [
     'Write an English continuous video script for H3 Studio. Return only plain text in the exact import format below. No markdown, blank lines, commentary, or timing labels in the output.',

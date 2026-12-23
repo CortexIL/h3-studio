@@ -18,7 +18,10 @@ import { StudioPage } from './StudioPage'
 beforeEach(() => {
   useLayout.setState({ layout: 'studio' })
   useCompose.setState({ prompt: '', split: 'single', shots: [], seconds: 10, preset: 'turbo', mode: 'i2v', takes: 1, keepAudio: true, sound: '', music: '', steps: null, shiftVideo: null, shiftAudio: null, width: null, height: null, seed: null, refs: [], startFrame: null, endFrame: null, extendSource: null, keyframes: [], audio: null, refVideos: [], refAudios: [], effects: [], initialized: true })
-  server.use(http.get('/api/status', () => HttpResponse.json(makeStatus())))
+  server.use(
+    http.get('/api/status', () => HttpResponse.json(makeStatus())),
+    http.get('/api/me', () => HttpResponse.json(makeStatus().user)),
+  )
 })
 
 test('the classic panel speaks the old names', async () => {
@@ -77,6 +80,31 @@ test('the studio page swaps panels with the layout', async () => {
   expect(create).not.toHaveAttribute('data-layout', 'classic')
   useLayout.setState({ layout: 'classic' })
   await waitFor(() => expect(screen.getByRole('region', { name: 'Create' })).toHaveAttribute('data-layout', 'classic'))
+})
+
+test.each(['studio', 'classic'] as const)('the %s video type switch keeps the draft and the selected layout', async layout => {
+  useLayout.setState({ layout })
+  useCompose.setState({ sequence: null, prompt: 'A sailboat at dawn' })
+  server.use(
+    http.get('/api/jobs', () => HttpResponse.json({ jobs: [] })),
+    http.get('/api/sequence/resources', () => HttpResponse.json({ pods: [] })),
+    http.post('/api/estimate', () => HttpResponse.json({
+      clips: 1, total_minutes: 8, cost_usd: 0.13, cost_per_clip_usd: 0.08, confidence: 'estimated',
+    })),
+  )
+  const user = userEvent.setup()
+  renderWithProviders(<StudioPage />)
+  const modes = () => within(screen.getByRole('group', { name: 'Video type' }))
+  expect(modes().getByRole('button', { name: 'Regular clip', pressed: true })).toBeVisible()
+  expect(modes().queryByRole('button', { name: 'Clear the form' })).toBeNull()
+  await user.click(modes().getByRole('button', { name: 'Continuous video' }))
+  expect(modes().getByRole('button', { name: 'Continuous video', pressed: true })).toBeVisible()
+  expect(screen.getByRole('region', { name: 'Continuous video' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Clear the form' })).toBeNull()
+  await user.click(modes().getByRole('button', { name: 'Regular clip' }))
+  expect(screen.getByRole('region', { name: 'Create' }).dataset.layout ?? 'studio').toBe(layout)
+  expect(useCompose.getState().prompt).toBe('A sailboat at dawn')
+  expect(useCompose.getState().sequence).toBeNull()
 })
 
 test('classic offers the same four qualities under the old names and keeps the chosen one', async () => {
