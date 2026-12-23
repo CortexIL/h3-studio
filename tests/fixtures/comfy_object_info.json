@@ -1,0 +1,318 @@
+{
+  "BasicGuider": {
+    "input": {
+      "required": {
+        "model": null,
+        "conditioning": null
+      },
+      "optional": {}
+    }
+  },
+  "BasicScheduler": {
+    "input": {
+      "required": {
+        "model": null,
+        "scheduler": null,
+        "steps": null,
+        "denoise": null
+      },
+      "optional": {}
+    }
+  },
+  "CLIPLoader": {
+    "input": {
+      "required": {
+        "clip_name": null,
+        "type": null
+      },
+      "optional": {
+        "device": null
+      }
+    }
+  },
+  "ComfyMathExpression": {
+    "input": {
+      "required": {
+        "expression": null,
+        "values": [
+          "COMFY_AUTOGROW_V3",
+          {
+            "template": {
+              "names": [
+                "a",
+                "b",
+                "c",
+                "d",
+                "e",
+                "f",
+                "g",
+                "h",
+                "i",
+                "j",
+                "k",
+                "l",
+                "m",
+                "n",
+                "o",
+                "p",
+                "q",
+                "r",
+                "s",
+                "t",
+                "u",
+                "v",
+                "w",
+                "x",
+                "y",
+                "z"
+              ],
+              "min": 1
+            }
+          }
+        ]
+      },
+      "optional": {}
+    }
+  },
+  "CreateVideo": {
+    "input": {
+      "required": {
+        "images": null,
+        "fps": null
+      },
+      "optional": {
+        "audio": null,
+        "bit_depth": null,
+        "color_space": null
+      }
+    }
+  },
+  "EmptyMiniMaxH3LatentAV": {
+    "input": {
+      "required": {
+        "width": null,
+        "height": null,
+        "length": null
+      },
+      "optional": {}
+    }
+  },
+  "GetImageSize": {
+    "input": {
+      "required": {
+        "image": null
+      },
+      "optional": {}
+    }
+  },
+  "GetVideoComponents": {
+    "input": {
+      "required": {
+        "video": null
+      },
+      "optional": {}
+    }
+  },
+  "ImageScaleToTotalPixels": {
+    "input": {
+      "required": {
+        "image": null,
+        "upscale_method": null,
+        "megapixels": null,
+        "resolution_steps": null
+      },
+      "optional": {}
+    }
+  },
+  "KSamplerSelect": {
+    "input": {
+      "required": {
+        "sampler_name": null
+      },
+      "optional": {}
+    }
+  },
+  "LoadImage": {
+    "input": {
+      "required": {
+        "image": null
+      },
+      "optional": {}
+    }
+  },
+  "LoadVideo": {
+    "input": {
+      "required": {
+        "file": null
+      },
+      "optional": {}
+    }
+  },
+  "LoraLoaderModelOnly": {
+    "input": {
+      "required": {
+        "model": null,
+        "lora_name": null,
+        "strength_model": null
+      },
+      "optional": {}
+    }
+  },
+  "MiniMaxH3AddGuide": {
+    "input": {
+      "required": {
+        "positive": null,
+        "latent": null,
+        "frame_idx": null
+      },
+      "optional": {
+        "vae": null,
+        "audio_vae": null,
+        "image": null,
+        "audio": null
+      }
+    }
+  },
+  "MiniMaxH3ImageToVideo": {
+    "input": {
+      "required": {
+        "clip": null,
+        "vae": null,
+        "prompt": null,
+        "width": null,
+        "height": null,
+        "length": null
+      },
+      "optional": {
+        "first_frame": null,
+        "last_frame": null
+      }
+    }
+  },
+  "MiniMaxH3ReferenceToVideo": {
+    "input": {
+      "required": {
+        "clip": null,
+        "prompt": null,
+        "width": null,
+        "height": null,
+        "length": null,
+        "ref_image_size": null
+      },
+      "optional": {
+        "vae": null,
+        "audio_vae": null,
+        "ref_images": [
+          "COMFY_AUTOGROW_V3",
+          {
+            "template": {
+              "prefix": "ref_image_",
+              "min": 0,
+              "max": 9
+            }
+          }
+        ],
+        "ref_videos": null,
+        "ref_video_audios": null,
+        "ref_audios": null
+      }
+    }
+  },
+  "MiniMaxH3SigmaShift": {
+    "input": {
+      "required": {
+        "model": null,
+        "shift_video": null,
+        "shift_audio": null
+      },
+      "optional": {}
+    }
+  },
+  "PrimitiveFloat": {
+    "input": {
+      "required": {
+        "value": null
+      },
+      "optional": {}
+    }
+  },
+  "RandomNoise": {
+    "input": {
+      "required": {
+        "noise_seed": null
+      },
+      "optional": {}
+    }
+  },
+  "ResolutionSelector": {
+    "input": {
+      "required": {
+        "aspect_ratio": null,
+        "megapixels": null,
+        "multiple": null
+      },
+      "optional": {
+        "preview": null
+      }
+    }
+  },
+  "SamplerCustomAdvanced": {
+    "input": {
+      "required": {
+        "noise": null,
+        "guider": null,
+        "sampler": null,
+        "sigmas": null,
+        "latent_image": null
+      },
+      "optional": {}
+    }
+  },
+  "SaveVideo": {
+    "input": {
+      "required": {
+        "video": null,
+        "filename_prefix": null,
+        "format": null
+      },
+      "optional": {
+        "codec": null
+      }
+    }
+  },
+  "UNETLoader": {
+    "input": {
+      "required": {
+        "unet_name": null,
+        "weight_dtype": null
+      },
+      "optional": {}
+    }
+  },
+  "VAEDecode": {
+    "input": {
+      "required": {
+        "samples": null,
+        "vae": null
+      },
+      "optional": {}
+    }
+  },
+  "VAEDecodeAudio": {
+    "input": {
+      "required": {
+        "samples": null,
+        "vae": null
+      },
+      "optional": {}
+    }
+  },
+  "VAELoader": {
+    "input": {
+      "required": {
+        "vae_name": null
+      },
+      "optional": {}
+    }
+  }
+}

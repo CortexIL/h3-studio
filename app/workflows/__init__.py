@@ -141,9 +141,24 @@ def _to_extend(graph: dict[str, Any], job: dict[str, Any] | None = None) -> None
     clip carries the old one's movement and audio across the join, because those
     frames are anchored rather than merely described.
     """
-    h3_id, h3 = _h3_node(graph)
+    _, h3 = _h3_node(graph)
     h3["inputs"].pop("first_frame", None)
     h3["inputs"].pop("last_frame", None)
+    _anchor_video(graph, "source.mp4")
+
+    # An optional second input steers the destination of an ordinary Extend.
+    if len((job or {}).get("ref_images") or []) >= 2:
+        graph[END_FRAME_LOADER_ID] = {
+            "class_type": "LoadImage",
+            "_meta": {"title": "Load Image (where the extension arrives)"},
+            "inputs": {"image": "end.png"},
+        }
+        h3["inputs"]["last_frame"] = [END_FRAME_LOADER_ID, 0]
+
+
+def _anchor_video(graph: dict[str, Any], name: str) -> None:
+    """Anchor motion and audio without disconnecting any R2V references."""
+    h3_id, h3 = _h3_node(graph)
     video_vae = h3["inputs"]["vae"]
     audio_vae = _audio_vae_link(graph)
 
@@ -154,7 +169,7 @@ def _to_extend(graph: dict[str, Any], job: dict[str, Any] | None = None) -> None
     graph[LOAD_VIDEO_ID] = {
         "class_type": "LoadVideo",
         "_meta": {"title": "Load Video (the clip being continued)"},
-        "inputs": {"file": "source.mp4"},
+        "inputs": {"file": Path(name).name},
     }
     graph[VIDEO_PARTS_ID] = {
         "class_type": "GetVideoComponents",
@@ -175,17 +190,6 @@ def _to_extend(graph: dict[str, Any], job: dict[str, Any] | None = None) -> None
             "frame_idx": 0,
         },
     }
-
-    # An extension may also be told where to arrive. The guide fixes where it
-    # comes *from*; without a last frame the clip continues wherever the prompt
-    # takes it, which is the one thing extend cannot be asked for in words.
-    if len((job or {}).get("ref_images") or []) >= 2:
-        graph[END_FRAME_LOADER_ID] = {
-            "class_type": "LoadImage",
-            "_meta": {"title": "Load Image (where the extension arrives)"},
-            "inputs": {"image": "end.png"},
-        }
-        h3["inputs"]["last_frame"] = [END_FRAME_LOADER_ID, 0]
 
 
 R2V_NODE = "MiniMaxH3ReferenceToVideo"
@@ -672,6 +676,9 @@ def build_workflow(job: dict[str, Any], cfg: Any,
     for slot, key in zip(REF_SLOTS.get(mode, ()), job.get("ref_images") or []):
         put(slot, Path(str(key)).name)
 
+    if mode == "r2v" and job.get("continuation"):
+        _anchor_video(graph, job["continuation"])
+
     if job.get("audio_key"):
         _add_audio_guide(graph, str(job.get("audio_name") or job["audio_key"]))
 
@@ -1028,6 +1035,22 @@ def validate_graph(graph: dict[str, Any],
             continue
         declared = dict((spec.get("input") or {}).get("required") or {})
         optional = dict((spec.get("input") or {}).get("optional") or {})
+        # In ComfyUI V3 an Autogrow field declares the group, but the
+        # API graph supplies its individual sockets, e.g. values.a.
+        for group, socket in {**declared, **optional}.items():
+            if not (isinstance(socket, (list, tuple)) and len(socket) > 1
+                    and socket[0] == "COMFY_AUTOGROW_V3"):
+                continue
+            template = socket[1]["template"]
+            names = template.get("names", [])
+            if template.get("prefix"):
+                names = [template["prefix"] + str(i) for i in range(template["max"])]
+            sockets = {f"{group}.{name}" for name in names}
+            if len(sockets.intersection(inputs)) < template.get("min", 0):
+                problems.append(f"{nid}.{group}: too few inputs for {cls}")
+            declared.pop(group, None)
+            optional.pop(group, None)
+            optional.update(dict.fromkeys(sockets))
         for field in inputs:
             if field not in declared and field not in optional:
                 problems.append(f"{nid}.{field}: {cls} does not accept an input by that name")

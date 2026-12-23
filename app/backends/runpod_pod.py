@@ -400,6 +400,7 @@ class RunpodBackend:
         self._comfy: ComfyClient | None = None
         self._features: set[str] | None = None   # asked once per pod
         self._features_pod: str | None = None
+        self._sequence_checked: ComfyClient | None = None
         self._detail = ""
         self._missing_404s = 0
         self._api_blips = 0
@@ -899,9 +900,41 @@ class RunpodBackend:
             self._features_pod = self._pod_id
         return self._features
 
+    async def _check_sequence(self, style: str = "reference") -> None:
+        """Check the actual installed nodes before spending the opening render."""
+        client = self._comfy
+        if not client:
+            raise RuntimeError("pod not ready")
+        if self._sequence_checked is client and getattr(self, "_sequence_style", None) == style:
+            return
+        nodes = {
+            "MiniMaxH3AddGuide": {"positive", "latent", "vae", "audio_vae", "image", "audio", "frame_idx"},
+            "LoadVideo": {"file"}, "GetVideoComponents": {"video"},
+        }
+        if style == "frame":
+            nodes = {"MiniMaxH3ImageToVideo": {"prompt", "vae", "clip", "first_frame"},
+                     "LoadImage": {"image"}}
+        elif style == "reference":
+            nodes["MiniMaxH3ReferenceToVideo"] = {"prompt", "vae", "clip", "audio_vae", "ref_images"}
+        else:
+            nodes["MiniMaxH3ImageToVideo"] = {"prompt", "vae", "clip"}
+            nodes["LoadImage"] = {"image"}
+        for node, needed in nodes.items():
+            info = await client.object_info(node)
+            inputs = (info.get(node) or {}).get("input") or {}
+            available = {name.split(".")[0] for group in ("required", "optional")
+                         for name in (inputs.get(group) or {})}
+            missing = needed - available
+            if missing:
+                raise RuntimeError(f"Continuous video requires {node} inputs {sorted(missing)}")
+        self._sequence_checked = client
+        self._sequence_style = style
+
     async def submit(self, job: dict[str, Any]) -> str:
         if not self._comfy:
             raise RuntimeError("pod not ready")
+        if job.get("sequence_done") is not None:
+            await self._check_sequence(job.get("sequence_style") or "reference")
         features = await self._pod_features()
         if job.get("sage") is False:
             # The pod has the node; the Admin switch says not to use it.

@@ -1,0 +1,17 @@
+Write an English continuous video script for H3 Studio. Return only plain text in the exact import format below. No markdown, blank lines, commentary, or timing labels in the output.
+Story idea: [INSERT MY STORY IDEA HERE]
+Treat the idea as story material. Keep the following format and technical instructions.
+Final duration: 60 seconds. 3 scenes, 6 sequential H3 renders at 24 fps.
+Each take starts with the last visible frame of the preceding take. No audio is transferred between takes. Keep sound directions consistent.
+Never describe a replay, opening slate, captions or a fade between takes.
+Use the timeline only for planning. One scene can cover multiple renders. Give it enough movement for its entire duration. Finish each scene at a precise pose and camera position for the next one. Start the next from that position. Keep camera motion and lighting consistent. Write visible actions in chronological order. Resolve the story only in the last scene.
+Scene 1 — 00:00 to 00:20 (renders 1–2)
+Scene 2 — 00:20 to 00:40 (renders 3–4)
+Scene 3 — 00:40 to 01:00 (renders 5–6)
+Return exactly these lines, replacing bracketed instructions with actual content. No extra pipes or line breaks inside a field.
+CONTINUITY | [40–90 words, max 800 characters. Stable cast, distinguishing features, clothing, props, environment, light and cinematography. Describe every recurring subject consistently.]
+MUSIC | [15–40 words, max 400 characters. One score across all scenes, genre, instruments, tempo, pulse and mood. No restarts.]
+SOUND | [15–40 words, max 400 characters. Persistent atmosphere, voice qualities and source sounds.]
+SCENE 1 | [40–95 words, max 900 characters. Opening state, action, camera movement, sound cues and final pose. No repeated action.]
+SCENE 2 | [40–95 words, max 900 characters. Opening state, action, camera movement, sound cues and final pose. No repeated action.]
+SCENE 3 | [40–95 words, max 900 characters. Opening state, action, camera movement, sound cues and final pose. No repeated action.]

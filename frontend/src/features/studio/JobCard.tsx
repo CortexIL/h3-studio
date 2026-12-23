@@ -156,6 +156,7 @@ function JobCardImpl({ job }: { job: Job }) {
       action: () => deleteClip.mutateAsync(job.id),
     })
 
+  const renders = job.sequence_plan?.length ?? (job.seconds === 60 ? 7 : 2)
   const isDone = job.status === 'done' && Boolean(job.video_url)
   const active = job.status === 'queued' || job.status === 'running'
 
@@ -180,9 +181,16 @@ function JobCardImpl({ job }: { job: Job }) {
           <StatusBadge status={job.status} />
           <span className="rounded-full border px-2 py-0.5">{t('time.seconds', { n: job.seconds })}</span>
           <span className="rounded-full border px-2 py-0.5">{presetLabel(job.preset)}</span>
-          <span className="rounded-full border px-2 py-0.5">{modeLabel(job.mode)}</span>
+          <span className="rounded-full border px-2 py-0.5">{job.sequence_done == null ? modeLabel(job.mode) : t('seq.title')}</span>
           {byOther ? <span className="rounded-full border px-2 py-0.5">{t('clip.by', { name: byOther })}</span> : null}
         </div>
+        {job.sequence_done != null && !isDone && (
+          <div className="grid gap-1 text-xs text-muted-foreground" aria-live="polite">
+            <span>{job.sequence_done === renders && job.status === 'running'
+              ? t('seq.joining') : t('seq.progress', { n: job.sequence_done, total: renders })}</span>
+            <progress className="h-1 w-full accent-primary" max={renders} value={job.sequence_done} />
+          </div>
+        )}
         {job.ref_images.length ? (
           <div className="flex gap-1.5">
             {job.ref_images.slice(0, 4).map((key) => (

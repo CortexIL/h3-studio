@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -39,7 +40,8 @@ COLUMNS = """
     attempts, error, output_key, output_bytes, remote_id, poster_key, keep_audio,
     sound, music, steps, shift_video, shift_audio, width, height, keyframes, audio_key,
     upscale_factor, source_frames, source_job_id, ref_videos, ref_audios, effects,
-    label, project_id::text AS project_id,
+    label, sequence_done, sequence_plan, sequence_style, sequence_scenes,
+    project_id::text AS project_id,
     (SELECT email FROM users u WHERE u.id = jobs.user_id) AS made_by
 """
 
@@ -96,11 +98,21 @@ async def add(user_id: str, prompt: str, *, seconds: int = 10,
               upscale_factor: int | None = None, source_frames: int | None = None,
               source_job_id: str | None = None, ref_videos: Iterable[str] = (),
               ref_audios: Iterable[str] = (), effects: Iterable[str] = (),
-              label: str | None = None, project_id: str | None = None) -> str:
+              label: str | None = None, project_id: str | None = None,
+              sequence: bool = False, sequence_plan: Iterable[int] | None = None,
+              sequence_style: str | None = None,
+              sequence_scenes: Iterable[str] | None = None) -> str:
     """Queue one clip. `keep_audio` of None means "whatever this install does";
     a None control means "whatever the preset says"; a None `project_id` means
     the user's "My clips"."""
     job_id = uuid.uuid4().hex[:12]
+    if sequence:
+        from ..sequence import PLANS
+        if sequence_plan is None:
+            sequence_plan = PLANS[seconds]  # legacy minute/preview clients
+        sequence_style = sequence_style or "reference"
+        if seed is None:
+            seed = secrets.randbits(31)
     if project_id is None:
         project_id = await projects.personal_for(user_id)
     async with connection() as conn:
@@ -108,15 +120,19 @@ async def add(user_id: str, prompt: str, *, seconds: int = 10,
             "INSERT INTO jobs (id, user_id, project_id, prompt, ref_images, seconds, seed, mode,"
             " preset, keep_audio, sound, music, steps, shift_video, shift_audio,"
             " width, height, keyframes, audio_key, upscale_factor, source_frames,"
-            " source_job_id, ref_videos, ref_audios, effects, label, queue_pos)"
+            " source_job_id, ref_videos, ref_audios, effects, label, sequence_done,"
+            " sequence_plan, sequence_style, sequence_scenes, queue_pos)"
             " VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,"
-            " %s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s, EXTRACT(EPOCH FROM now()))",
+            " %s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s::smallint[],%s,%s::text[],"
+            " EXTRACT(EPOCH FROM now()))",
             (job_id, user_id, project_id, prompt, json.dumps(list(ref_images)), seconds, seed,
              mode, preset, keep_audio, sound or None, music or None, steps,
              shift_video, shift_audio, width, height, json.dumps(list(keyframes)),
              audio_key or None, upscale_factor, source_frames, source_job_id,
              json.dumps(list(ref_videos)), json.dumps(list(ref_audios)),
-             json.dumps(list(effects)), label or None),
+             json.dumps(list(effects)), label or None, 0 if sequence else None,
+             list(sequence_plan) if sequence_plan else None, sequence_style,
+             list(sequence_scenes) if sequence_scenes else None),
         )
         await conn.commit()
     return job_id
@@ -289,12 +305,22 @@ async def dismiss_for(user_id: str, job_id: str) -> bool:
     return cur.rowcount > 0
 
 
+async def _discard_parts(deleted: list[dict]) -> None:
+    for job in deleted:
+        if job["sequence_done"]:
+            from .. import sequence, storage
+            await sequence.cleanup(job, storage.get_storage())
+
+
 async def delete_for(user_id: str, job_id: str) -> bool:
     async with connection() as conn:
-        cur = await conn.execute("DELETE FROM jobs WHERE id=%s AND user_id=%s",
-                                 (job_id, user_id))
+        cur = await conn.execute(
+            "DELETE FROM jobs WHERE id=%s AND user_id=%s RETURNING id,user_id,sequence_done",
+            (job_id, user_id))
+        deleted = await cur.fetchall()
         await conn.commit()
-    return cur.rowcount > 0
+    await _discard_parts(deleted)
+    return bool(deleted)
 
 
 async def clear_finished_for(user_id: str, *, project_id: str | None = None) -> int:
@@ -310,10 +336,12 @@ async def clear_finished_for(user_id: str, *, project_id: str | None = None) -> 
             f"UPDATE jobs SET dismissed_at=now() WHERE {mine} AND status='done'"
             " AND dismissed_at IS NULL", params)
         dropped = await conn.execute(
-            f"DELETE FROM jobs WHERE {mine} AND status IN ('failed','cancelled')",
-            params)
+            f"DELETE FROM jobs WHERE {mine} AND status IN ('failed','cancelled')"
+            " RETURNING id,user_id,sequence_done", params)
+        deleted = await dropped.fetchall()
         await conn.commit()
-    return hidden.rowcount + dropped.rowcount
+    await _discard_parts(deleted)
+    return hidden.rowcount + len(deleted)
 
 
 async def clear_queued_for(user_id: str, *, project_id: str | None = None) -> int:
@@ -327,9 +355,12 @@ async def clear_queued_for(user_id: str, *, project_id: str | None = None) -> in
     mine, params = _mine(user_id, project_id)
     async with connection() as conn:
         cur = await conn.execute(
-            f"DELETE FROM jobs WHERE {mine} AND status='queued'", params)
+            f"DELETE FROM jobs WHERE {mine} AND status='queued'"
+            " RETURNING id,user_id,sequence_done", params)
+        deleted = await cur.fetchall()
         await conn.commit()
-    return cur.rowcount
+    await _discard_parts(deleted)
+    return len(deleted)
 
 
 # One pod renders for everybody, so queue order is how the GPU gets shared out.
@@ -397,6 +428,20 @@ _FAIR_CTE = f"""
         FROM ranked WHERE status='queued'
     )
 """
+
+
+async def claim_ready_sequence() -> dict[str, Any] | None:
+    """A retry after the final checkpoint needs FFmpeg only, even on a cold server."""
+    async with connection() as conn:
+        row = await (await conn.execute(f"""
+            UPDATE jobs SET status='running', started_at=now(), attempts=attempts+1
+            WHERE id = (SELECT id FROM jobs WHERE status='queued' AND
+                        sequence_done=cardinality(sequence_plan)
+                        ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
+            RETURNING {COLUMNS}
+        """)).fetchone()
+        await conn.commit()
+    return _shape(row)
 
 
 async def claim_next_queued() -> dict[str, Any] | None:

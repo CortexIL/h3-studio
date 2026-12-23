@@ -1,5 +1,5 @@
 import { Film, Loader2 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { request } from '@/api/client'
 import { useArchive } from '@/api/queries'
@@ -23,11 +23,14 @@ interface SourceCut {
   seconds: number
 }
 
-export function ExtendSourceDialog({ open, onOpenChange }: {
+export function ExtendSourceDialog({ open, onOpenChange, onFrame }: {
+  onFrame?: (key: string) => void
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
   const t = useT()
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
   const [query, setQuery] = useState('')
   const debounced = useDebouncedValue(query, 300)
   // Any finished clip can be continued, so no mode filter here.
@@ -41,7 +44,18 @@ export function ExtendSourceDialog({ open, onOpenChange }: {
     setCutting(clip.id)
     setFailed(null)
     try {
-      const cut = await request<SourceCut>(`/api/jobs/${clip.id}/extend-source`, { method: 'POST' })
+      const url = `/api/jobs/${clip.id}/extend-source`
+      if (onFrame) {
+        const controller = new AbortController()
+        pending.current = controller
+        const frame = await request<{ key: string }>(url + '?last_frame=true', { method: 'POST', signal: controller.signal })
+        if (controller.signal.aborted) return
+        if (!frame.key.endsWith('.png')) throw new Error(t('seq.sourceError'))
+        onFrame(frame.key)
+        onOpenChange(false)
+        return
+      }
+      const cut = await request<SourceCut>(url, { method: 'POST' })
       const { setExtendSource, setPreset, setMode } = useCompose.getState()
       setExtendSource({
         from: 'clip',
@@ -66,7 +80,7 @@ export function ExtendSourceDialog({ open, onOpenChange }: {
       <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>{t('extendDialog.title')}</DialogTitle>
-          <DialogDescription>{t('extendDialog.desc')}</DialogDescription>
+          <DialogDescription>{t(onFrame ? 'seq.videoHelp' : 'extendDialog.desc')}</DialogDescription>
         </DialogHeader>
 
         <Input

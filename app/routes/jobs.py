@@ -1,6 +1,8 @@
 """The queue, from the browser's side. Every read is scoped to the caller."""
 from __future__ import annotations
 
+import shutil
+import subprocess
 import time
 from pathlib import PurePosixPath
 from typing import Any, Literal
@@ -9,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import controls
+from .. import controls, sequence
 from .. import storage as storage_mod
 from ..auth import current_user, is_developer
 from ..sinks import tail_clip_bytes, video_frame_count
@@ -47,6 +49,11 @@ def split_prompts(text: str, mode: str | None) -> list[str]:
 
 class NewJobs(BaseModel):
     prompts: str = ""
+    sequence: Literal["minute", "preview", "custom"] | None = None
+    segment_seconds: int | None = None
+    segment_lengths: list[int] = Field(default_factory=list, max_length=85)
+    continuity: Literal["frame", "extend", "reference"] | None = None
+    scenes: list[str] = Field(default_factory=list, max_length=85)
     split: str | None = None          # "single" (default) or "lines"
     seconds: int | None = None
     preset: str | None = None
@@ -243,6 +250,9 @@ async def _again(user_id: str, job: dict[str, Any]) -> str:
     """Queue a fresh copy of `job` for `user_id`, in the clip's own project."""
     return await jobs_store.add(
         user_id, job["prompt"], seconds=job["seconds"],
+        sequence=job.get("sequence_done") is not None,
+        sequence_plan=job.get("sequence_plan"), sequence_style=job.get("sequence_style"),
+        sequence_scenes=job.get("sequence_scenes"),
         ref_images=job["ref_images"], mode=job["mode"], preset=job["preset"],
         keep_audio=job.get("keep_audio"),
         sound=job.get("sound"), music=job.get("music"),
@@ -285,6 +295,35 @@ async def _shaped(user: dict, job: dict[str, Any]) -> dict[str, Any]:
                       rights=rights(user["id"], job["user_id"], job["my_role"]))
 
 
+def _sequence_options(body: NewJobs):
+    if not body.sequence:
+        if body.segment_seconds is not None or body.segment_lengths or body.scenes or body.continuity:
+            raise HTTPException(400, "Choose continuous video to set scenes or take lengths")
+        return None
+    if body.preset not in (None, "sharp", "turbo"):
+        raise HTTPException(400, "Continuous video supports Quick (turbo) and Sharp")
+    # Keep the timing of older clients. New composer requests frame explicitly.
+    style = body.continuity or ("reference" if body.sequence == "minute" else "extend")
+    if len(body.ref_images) > 1 or body.mode not in (None, "i2v" if body.ref_images else "t2v"):
+        raise HTTPException(400, "Choose one opening frame or text only")
+    if body.sequence == "custom":
+        seconds = 60 if body.seconds is None else body.seconds
+        try:
+            plan = sequence.make_plan(seconds, 10 if body.segment_seconds is None
+                                      else body.segment_seconds, body.segment_lengths, style=style)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        seconds = sequence.LENGTHS[body.sequence]
+        if body.seconds not in (None, seconds) or body.segment_seconds is not None or body.segment_lengths:
+            raise HTTPException(400, "Choose custom for adjustable lengths")
+        plan = ((10,) * 6 if style == "frame" and seconds == 60 else sequence.PLANS[seconds])
+    if (len(body.scenes) > len(plan) or
+            any(not x.strip() or len(x.strip()) > 900 for x in body.scenes)):
+        raise HTTPException(400, "Use up to one non-empty scene per take, 900 characters per scene")
+    return seconds, plan, style
+
+
 @router.post("/jobs")
 async def add_jobs(body: NewJobs, request: Request,
                    scope: dict | None = Depends(project_scope),
@@ -294,6 +333,21 @@ async def add_jobs(body: NewJobs, request: Request,
     prompts = split_prompts(body.prompts, body.split)
     if not prompts:
         raise HTTPException(400, "no prompts given")
+    options = _sequence_options(body)
+    if options:
+        if (body.split not in (None, "single") or body.count != 1 or len(prompts) != 1
+                or body.keyframes
+                or body.audio or body.ref_videos or body.ref_audios or body.effects
+                or body.steps or body.shift_video
+                or body.shift_audio):
+            raise HTTPException(400, "Continuous video needs one text prompt and the automatic settings")
+        limit = 800 if body.scenes else 1800
+        if len(prompts[0]) > limit or max(len(body.music or ""), len(body.sound or "")) > 400:
+            raise HTTPException(400, f"Use up to {limit} prompt characters and 400 per sound field")
+        if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
+            raise HTTPException(503, "Continuous video needs FFmpeg and ffprobe")
+        body.mode = "i2v" if body.ref_images else "t2v"
+        body.preset = body.preset or "sharp"
     takes = max(1, min(MAX_TAKES, body.count))
     preset = body.preset or cfg.generation.default_preset
     if not cfg.generation.allows(preset, is_developer(user)):
@@ -302,9 +356,14 @@ async def add_jobs(body: NewJobs, request: Request,
     if mode not in MODES:
         raise HTTPException(400, f"unknown mode {mode!r}")
     refs = await allowed_keys(user["id"], project_id, body.ref_images)
+    if options and body.ref_images:
+        if (refs != body.ref_images or not refs[0].endswith(".frame.png")
+                or not await request.app.state.storage.head(refs[0])):
+            raise HTTPException(400, "Opening frame unavailable. Choose the source again.")
     mode = without_picture(mode, refs)
     check_refs(mode, refs)
-    seconds = max(4, min(15, body.seconds or cfg.generation.default_seconds))
+    seconds = (options[0] if options
+               else max(4, min(15, body.seconds or cfg.generation.default_seconds)))
     knobs = _controls(body)
     ref_videos, ref_audios = await _reference_media(user["id"], project_id, body, mode, refs)
     keyframes = await _keyframes(user["id"], project_id, body, seconds)
@@ -318,6 +377,9 @@ async def add_jobs(body: NewJobs, request: Request,
             created.append(await jobs_store.add(
                 user["id"], prompt[:2000], seconds=seconds, ref_images=refs,
                 seed=seed, mode=mode, preset=preset, keep_audio=body.keep_audio,
+                sequence=bool(options), sequence_plan=options[1] if options else None,
+                sequence_style=options[2] if options else None,
+                sequence_scenes=[s.strip() for s in body.scenes] or None,
                 sound=_direction(body.sound), music=_direction(body.music),
                 keyframes=keyframes, audio_key=audio_key, ref_videos=ref_videos,
                 ref_audios=ref_audios, effects=effects_mod.clean(body.effects),
@@ -363,8 +425,19 @@ async def upscale(job_id: str, body: UpscaleBody, request: Request,
     return {"ok": True, "job_id": new_id, "frames": frames}
 
 
+async def save_start_frame(request: Request, user_id: str, data: bytes, *, video: bool):
+    """Convert before queueing, so an unreadable source never starts a paid job."""
+    try:
+        frame = await run_in_threadpool(sequence.opening_png, data, video=video)
+    except (ValueError, OSError, subprocess.SubprocessError, SyntaxError, OverflowError) as exc:
+        raise HTTPException(400, "Could not read the opening frame") from exc
+    key = storage_mod.upload_key(user_id, ".frame.png")
+    await request.app.state.storage.put(key, frame, "image/png")
+    return {"key": key, "name": PurePosixPath(key).name}
+
+
 @router.post("/jobs/{job_id}/extend-source")
-async def extend_source(job_id: str, request: Request,
+async def extend_source(job_id: str, request: Request, last_frame: bool = False,
                         user: dict = Depends(current_user)) -> dict[str, Any]:
     """Cut the tail off a finished clip I may make from, ready for a job to continue it.
 
@@ -388,6 +461,8 @@ async def extend_source(job_id: str, request: Request,
     except storage_mod.ObjectMissing:
         raise HTTPException(404, "that clip's video is gone") from None
 
+    if last_frame:
+        return await save_start_frame(request, user["id"], data, video=True)
     tail = await run_in_threadpool(tail_clip_bytes, data)
     if tail is None:
         raise HTTPException(400, "that clip could not be read")
@@ -418,6 +493,8 @@ async def patch_job(job_id: str, body: JobPatch, request: Request,
     """
     cfg = request.app.state.cfg
     job = await _job_or_404(user, job_id, "manage")
+    if job.get("sequence_done") is not None:
+        raise HTTPException(409, "Copy a continuous video into the form to change it")
     if job["status"] == "running":
         raise HTTPException(409, "that job is generating right now - cancel it first")
 
@@ -635,6 +712,19 @@ async def estimate(body: NewJobs, request: Request) -> dict[str, Any]:
     preset = controls.effective(cfg.generation.preset(body.preset), _controls(body))
     seconds = body.seconds or cfg.generation.default_seconds
     gpu = cfg.runpod.gpu_preference[0] if cfg.runpod.gpu_preference else ""
+    if options := _sequence_options(body):
+        target, plan, style = options
+        quality = sequence.take_preset(body.preset, style, 0)
+        following = sequence.take_preset(body.preset, style, 1)
+        opening = controls.effective(cfg.generation.preset(quality), _controls(body))
+        rest = controls.effective(cfg.generation.preset(following), _controls(body))
+        # estimate_batch scales linearly in seconds. Charge boot only once and
+        # account for the extra steps of the reference model on later takes.
+        equivalent = plan[0] + sum(plan[1:]) * rest.steps / opening.steps
+        return {"clips": 1, "renders": len(plan), "sequence_plan": plan, "seconds": target,
+                "continuity": style, "preset": quality,
+                "visible_frames": sequence.visible_frames(plan, target, style),
+                **estimate_batch(gpu, 1, opening, equivalent, cfg, max_pods=1)}
     max_pods = await request.app.state.orch.max_pods()
     return {"clips": clips,
             **estimate_batch(gpu, clips, preset, seconds, cfg, max_pods=max_pods)}

@@ -3,6 +3,7 @@ import { createJSONStorage, persist } from 'zustand/middleware'
 
 import type { Job, Keyframe, Mode, NewJobsBody, PublicConfig } from '@/api/types'
 import { t } from '@/i18n'
+import { defaults, fromSequence, type SequenceDraft } from './sequence'
 
 export type Split = 'single' | 'lines' | 'shots'
 
@@ -149,6 +150,12 @@ export interface Draft {
 }
 
 interface ComposeState extends Draft {
+  timing: SequenceDraft
+  setTiming: (patch: Partial<SequenceDraft>) => void
+  sequence: 'minute' | 'preview' | null
+  setSequence: (value: 'minute' | 'preview' | null) => void
+  portrait: boolean
+  setPortrait: (value: boolean) => void
   initialized: boolean
   setPrompt: (value: string) => void
   setSplit: (value: Split) => void
@@ -171,7 +178,7 @@ interface ComposeState extends Draft {
   applyDefaults: (config: PublicConfig) => void
   loadFromJob: (
     job: Pick<Job, 'prompt' | 'seconds' | 'preset' | 'mode' | 'ref_images'>
-      & Partial<Pick<Job, 'keep_audio' | 'sound' | 'music' | 'steps' | 'shift_video' | 'shift_audio' | 'width' | 'height' | 'keyframes' | 'audio' | 'ref_videos' | 'ref_audios' | 'effects'>>,
+      & Partial<Pick<Job, 'sequence_done' | 'sequence_plan' | 'sequence_style' | 'sequence_scenes' | 'keep_audio' | 'sound' | 'music' | 'steps' | 'shift_video' | 'shift_audio' | 'width' | 'height' | 'keyframes' | 'audio' | 'ref_videos' | 'ref_audios' | 'effects'>>,
   ) => void
   clearDraft: () => void
   restore: (draft: Draft) => void
@@ -227,6 +234,12 @@ export const useCompose = create<ComposeState>()(
       refAudios: [],
       effects: [],
       initialized: false,
+      sequence: null,
+      timing: defaults,
+      setTiming: (patch) => set((s) => ({ timing: { ...s.timing, ...patch } })),
+      setSequence: (sequence) => set({ sequence }),
+      portrait: false,
+      setPortrait: (portrait) => set({ portrait }),
       setPrompt: (prompt) => set({ prompt }),
       // Entering shots mode with nothing there starts two empty shots: the form
       // says what it is before a word is typed.
@@ -324,6 +337,9 @@ export const useCompose = create<ComposeState>()(
         })
         set((s) => ({
           prompt: job.prompt,
+          sequence: job.sequence_done == null ? null : job.sequence_plan?.[0] === 5 ? 'preview' : 'minute',
+          timing: job.sequence_done == null ? s.timing : fromSequence(job),
+          portrait: (job.height ?? 0) > (job.width ?? 0),
           split: 'single',
           seconds: clamp(job.seconds, SECONDS.min, SECONDS.max),
           preset: job.preset,
@@ -331,7 +347,7 @@ export const useCompose = create<ComposeState>()(
           takes: 1,
           // Every slot is set, never merged: a leftover frame from the previous
           // draft would ride along into a job that has nothing to do with it.
-          refs: frames || extending ? [] : tiles,
+          refs: frames || extending || job.sequence_done != null ? [] : tiles,
           startFrame: frames ? tiles[0] ?? null : null,
           endFrame: frames ? tiles[1] ?? null : null,
           extendSource:
@@ -364,6 +380,7 @@ export const useCompose = create<ComposeState>()(
       },
       clearDraft: () =>
         set((s) => ({
+          timing: { ...s.timing, opening: null },
           prompt: '', sound: '', music: '', refs: [], startFrame: null, endFrame: null, extendSource: null, keyframes: [], audio: null,
           refVideos: [], refAudios: [], effects: [],
           shots: s.split === 'shots' ? [newShot(), newShot()] : s.shots,
@@ -380,6 +397,9 @@ export const useCompose = create<ComposeState>()(
         version < 2 ? { ...(persisted as object), preset: 'turbo', initialized: false } : persisted,
       storage: createJSONStorage(() => sessionStorage),
       partialize: (s) => ({
+        sequence: s.sequence,
+        timing: s.timing,
+        portrait: s.portrait,
         prompt: s.prompt,
         split: s.split,
         shots: s.shots,

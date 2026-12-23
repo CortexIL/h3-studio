@@ -22,7 +22,7 @@ from ..sinks import (AUDIO_SUFFIXES, audio_track_bytes, clip_names,
                      reference_video_bytes, tail_clip_bytes)
 from ..auth import current_user, is_developer
 from ..store import jobs as jobs_store
-from .jobs import _target_project
+from .jobs import _target_project, save_start_frame
 from .projects import project_scope
 
 router = APIRouter(prefix="/api", tags=["media"],
@@ -58,6 +58,21 @@ async def upload(request: Request, file: UploadFile = File(...),
     await request.app.state.storage.put(key, data,
                                         file.content_type or "image/png")
     return {"key": key, "name": PurePosixPath(key).name}
+
+
+@router.post("/upload/start-frame")
+async def upload_start_frame(request: Request, file: UploadFile = File(...),
+                             user: dict = Depends(current_user)) -> dict[str, Any]:
+    """Use the original video, before the normal Extend route resamples its tail."""
+    suffix = PurePosixPath(file.filename or "").suffix.lower()
+    video = suffix in VIDEO_SUFFIXES
+    if not video and suffix not in IMAGE_SUFFIXES:
+        raise HTTPException(400, "Choose a picture or a video")
+    limit = MAX_VIDEO_BYTES if video else MAX_UPLOAD_BYTES
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"File exceeds {limit // (1024*1024)} MB")
+    return await save_start_frame(request, user["id"], data, video=video)
 
 
 @router.post("/upload/video")
