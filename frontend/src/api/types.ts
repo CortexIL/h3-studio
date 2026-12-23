@@ -80,6 +80,10 @@ export interface Job {
   label: string | null
   ref_images: string[]
   seconds: number
+  sequence_done?: number
+  sequence_plan?: number[]
+  sequence_style?: 'frame' | 'extend' | 'reference'
+  sequence_scenes?: string[] | null
   seed: number | null
   mode: Mode
   preset: string
@@ -128,6 +132,10 @@ export interface Clip {
   label: string | null
   ref_images: string[]
   seconds: number
+  sequence_done?: number
+  sequence_plan?: number[]
+  sequence_style?: 'frame' | 'extend' | 'reference'
+  sequence_scenes?: string[] | null
   seed: number | null
   preset: string
   mode: Mode
@@ -191,6 +199,11 @@ export interface JobsPage {
 }
 
 export interface NewJobsBody {
+  sequence?: 'minute' | 'preview' | 'custom'
+  segment_seconds?: number
+  segment_lengths?: number[]
+  scenes?: string[]
+  continuity?: 'frame' | 'extend' | 'reference'
   prompts: string
   split: 'single' | 'lines'
   seconds?: number
@@ -215,6 +228,12 @@ export interface NewJobsBody {
 }
 
 export interface Estimate {
+  preset?: string
+  renders?: number
+  sequence_plan?: number[]
+  visible_frames?: number[]
+  continuity?: 'frame' | 'extend' | 'reference'
+  seconds?: number
   clips: number
   gpu: string
   rate_per_hour: number

@@ -34,6 +34,7 @@ import time
 from pathlib import PurePosixPath
 from typing import Any, Callable
 
+from . import sequence
 from .backends import Backend, PodStatus
 from .config import Config
 from .store import ORCHESTRATOR_LOCK_KEY, get_pool, try_advisory_lock
@@ -426,6 +427,11 @@ class Orchestrator:
             await self._refresh()
             return
 
+        # A retry after a local join failure should not boot a GPU.
+        if counts["queued"] and (ready := await jobs.claim_ready_sequence()):
+            await self._assemble(ready)
+            return
+
         # Not while off: adopting first and tearing down next would kill pods an
         # admin means to reuse, as on 2026-11-05 - a deploy with the policy off
         # while five pods were up. They are adopted once the policy is on.
@@ -753,7 +759,10 @@ class Orchestrator:
             try:
                 preset = self.cfg.generation.preset(job.get("preset"))
                 names: list[str] = []
-                for key in job.get("ref_images") or []:
+                # Sequence preparation uploads only the opening or the previous
+                # retained frame. Never resend the opening on every checkpoint.
+                refs = job.get("ref_images") if job.get("sequence_done") is None else []
+                for key in refs or []:
                     name = PurePosixPath(key).name
                     stage = f"reading {name}"
                     data = await self.storage.get(key)
@@ -792,6 +801,18 @@ class Orchestrator:
                     # Same door as the images: /upload/image writes any bytes.
                     audio_name = await backend.upload_image(data, name)
                 stage = "submitting to the GPU"
+                if job.get("sequence_done") is not None:
+                    if job["sequence_done"] == len(job["sequence_plan"]):
+                        await self._assemble(job)
+                        continue
+                    stage = "preparing continuity guides"
+                    job = await sequence.prepare(job, self.storage, backend)
+                    names = job["ref_images"]
+                    keyframes = job.get("keyframes") or []
+                    current = await jobs.get_any(job["id"])
+                    if not current or current["status"] != "running":
+                        continue
+                    stage = "submitting continuous video to the GPU"
                 # The names ComfyUI stored, which is what the graph must reference.
                 remote_id = await backend.submit(
                     {**job, "ref_images": names, "keyframes": keyframes,
@@ -856,32 +877,70 @@ class Orchestrator:
                 await self._fail_or_retry(job, res.error or "unknown failure")
                 continue
             video = res.video or b""
+            if job.get("sequence_done") is not None:
+                await self._checkpoint(job, video)
+            else:
+                await self._finish(job, video, res.filename or "clip.mp4")
+
+    async def _checkpoint(self, job: dict[str, Any], video: bytes) -> None:
+        i = job["sequence_done"]
+        plan = job["sequence_plan"]
+        key = sequence.part_key(job, i)
+        try:
+            await asyncio.to_thread(sequence.check_take, video, plan[i])
+            await self.storage.put(key, video, "video/mp4")
+        except Exception as exc:
+            await self._fail_or_retry(job, f"take {i+1} failed: {str(exc)[:240]}")
+            return
+        last = i + 1 == len(plan)
+        saved = await jobs.update_if(job["id"], "running", sequence_done=i+1,
+                                     status="running" if last else "queued",
+                                     remote_id=None, attempts=0, error=None)
+        if not saved:
+            await self.storage.delete(key)
+        elif last:
+            await self._assemble({**job, "sequence_done": i+1, "attempts": 0})
+
+    async def _assemble(self, job: dict[str, Any]) -> None:
+        try:
+            video = await sequence.assemble(job, self.storage)
+        except Exception as exc:
+            # Retrying the join should never repeat a paid render.
+            await jobs.update_if(job["id"], "running", status="failed", finished_at=time.time(),
+                                 error=f"Joining clips failed: {str(exc)[:240]}")
+            return
+        await self._finish(job, video, "continuous.mp4")
+
+    async def _finish(self, job: dict[str, Any], video: bytes, filename: str) -> None:
+        job_id = job["id"]
+        try:
+            key = await self.sink.put(job, video, filename)
+        except Exception as e:
+            await self._fail_or_retry(job, f"saving output failed: {str(e)[:300]}")
+            return
+        poster = None
+        make_poster = getattr(self.sink, "poster", None)
+        if make_poster is not None:
             try:
-                key = await self.sink.put(job, video, res.filename or "clip.mp4")
-            except Exception as e:
-                await self._fail_or_retry(job, f"saving output failed: {str(e)[:300]}")
-                continue
-            poster = None
-            make_poster = getattr(self.sink, "poster", None)
-            if make_poster is not None:
+                poster = await make_poster(job, video)
+            except Exception:
+                log.warning("no poster for %s", job_id, exc_info=True)
+        finished = await jobs.update_if(
+            job_id, "running", status="done", finished_at=time.time(),
+            output_key=key, output_bytes=len(video), poster_key=poster,
+            error=None)
+        if finished and job.get("sequence_done"):
+            await sequence.cleanup(job, self.storage)
+        if not finished:
+            # Cancelled between the upload and this line: don't leave the
+            # files behind with nothing pointing at them.
+            for stale in (key, poster):
+                if not stale:
+                    continue
                 try:
-                    poster = await make_poster(job, video)
+                    await self.storage.delete(stale)
                 except Exception:
-                    log.warning("no poster for %s", job_id, exc_info=True)
-            finished = await jobs.update_if(
-                job_id, "running", status="done", finished_at=time.time(),
-                output_key=key, output_bytes=len(video), poster_key=poster,
-                error=None)
-            if not finished:
-                # Cancelled between the upload and this line: don't leave the
-                # files behind with nothing pointing at them.
-                for stale in (key, poster):
-                    if not stale:
-                        continue
-                    try:
-                        await self.storage.delete(stale)
-                    except Exception:
-                        log.warning("could not remove %s after a late cancel", stale)
+                    log.warning("could not remove %s after a late cancel", stale)
 
     def _forget(self, job_id: str) -> None:
         self._inflight.pop(job_id, None)

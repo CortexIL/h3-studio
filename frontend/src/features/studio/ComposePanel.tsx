@@ -354,6 +354,9 @@ export function ComposePanel() {
       <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
         <h2 className="text-sm font-semibold">{t('compose.title')}</h2>
         <div className="flex-1" />
+        <Button variant="outline" size="sm" onClick={() => s.setSequence('minute')}>
+          <Sparkles className="size-4" />{t('seq.open')}
+        </Button>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon" className="size-8" onClick={clear} aria-label={t('compose.clearForm')}>
