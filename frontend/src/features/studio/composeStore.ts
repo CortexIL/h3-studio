@@ -178,7 +178,7 @@ interface ComposeState extends Draft {
   applyDefaults: (config: PublicConfig) => void
   loadFromJob: (
     job: Pick<Job, 'prompt' | 'seconds' | 'preset' | 'mode' | 'ref_images'>
-      & Partial<Pick<Job, 'sequence_done' | 'sequence_plan' | 'sequence_style' | 'sequence_scenes' | 'keep_audio' | 'sound' | 'music' | 'steps' | 'shift_video' | 'shift_audio' | 'width' | 'height' | 'keyframes' | 'audio' | 'ref_videos' | 'ref_audios' | 'effects'>>,
+      & Partial<Pick<Job, 'sequence_done' | 'sequence_plan' | 'sequence_style' | 'sequence_scenes' | 'sequence_board' | 'keep_audio' | 'sound' | 'music' | 'steps' | 'shift_video' | 'shift_audio' | 'width' | 'height' | 'keyframes' | 'audio' | 'ref_videos' | 'ref_audios' | 'effects'>>,
   ) => void
   clearDraft: () => void
   restore: (draft: Draft) => void
@@ -337,8 +337,9 @@ export const useCompose = create<ComposeState>()(
         })
         set((s) => ({
           prompt: job.prompt,
-          sequence: job.sequence_done == null ? null : job.sequence_plan?.[0] === 5 ? 'preview' : 'minute',
-          timing: job.sequence_done == null ? s.timing : fromSequence(job),
+          sequence: job.sequence_done == null ? null : !job.sequence_board && job.sequence_plan?.[0] === 5 ? 'preview' : 'minute',
+          timing: job.sequence_done == null ? s.timing : { ...fromSequence(job),
+            advanced: Boolean(job.steps || job.shift_video || job.shift_audio || job.effects?.length) },
           portrait: (job.height ?? 0) > (job.width ?? 0),
           split: 'single',
           seconds: clamp(job.seconds, SECONDS.min, SECONDS.max),

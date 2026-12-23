@@ -40,7 +40,8 @@ COLUMNS = """
     attempts, error, output_key, output_bytes, remote_id, poster_key, keep_audio,
     sound, music, steps, shift_video, shift_audio, width, height, keyframes, audio_key,
     upscale_factor, source_frames, source_job_id, ref_videos, ref_audios, effects,
-    label, sequence_done, sequence_plan, sequence_style, sequence_scenes,
+    label, sequence_done, sequence_plan, sequence_style, sequence_scenes, sequence_board,
+    sequence_repair, sequence_fixes,
     project_id::text AS project_id,
     (SELECT email FROM users u WHERE u.id = jobs.user_id) AS made_by
 """
@@ -101,13 +102,16 @@ async def add(user_id: str, prompt: str, *, seconds: int = 10,
               label: str | None = None, project_id: str | None = None,
               sequence: bool = False, sequence_plan: Iterable[int] | None = None,
               sequence_style: str | None = None,
-              sequence_scenes: Iterable[str] | None = None) -> str:
+              sequence_scenes: Iterable[str] | None = None,
+              sequence_board: list[dict] | None = None) -> str:
     """Queue one clip. `keep_audio` of None means "whatever this install does";
     a None control means "whatever the preset says"; a None `project_id` means
     the user's "My clips"."""
     job_id = uuid.uuid4().hex[:12]
+    progress = None
     if sequence:
-        from ..sequence import PLANS
+        from ..sequence import PLANS, next_render
+        progress = next_render(sequence_board, 0)
         if sequence_plan is None:
             sequence_plan = PLANS[seconds]  # legacy minute/preview clients
         sequence_style = sequence_style or "reference"
@@ -121,18 +125,19 @@ async def add(user_id: str, prompt: str, *, seconds: int = 10,
             " preset, keep_audio, sound, music, steps, shift_video, shift_audio,"
             " width, height, keyframes, audio_key, upscale_factor, source_frames,"
             " source_job_id, ref_videos, ref_audios, effects, label, sequence_done,"
-            " sequence_plan, sequence_style, sequence_scenes, queue_pos)"
+            " sequence_plan, sequence_style, sequence_scenes, sequence_board, queue_pos)"
             " VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,"
-            " %s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s::smallint[],%s,%s::text[],"
+            " %s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s::smallint[],%s,%s::text[],%s::jsonb,"
             " EXTRACT(EPOCH FROM now()))",
             (job_id, user_id, project_id, prompt, json.dumps(list(ref_images)), seconds, seed,
              mode, preset, keep_audio, sound or None, music or None, steps,
              shift_video, shift_audio, width, height, json.dumps(list(keyframes)),
              audio_key or None, upscale_factor, source_frames, source_job_id,
              json.dumps(list(ref_videos)), json.dumps(list(ref_audios)),
-             json.dumps(list(effects)), label or None, 0 if sequence else None,
+             json.dumps(list(effects)), label or None, progress,
              list(sequence_plan) if sequence_plan else None, sequence_style,
-             list(sequence_scenes) if sequence_scenes else None),
+             list(sequence_scenes) if sequence_scenes else None,
+             json.dumps(sequence_board) if sequence_board else None),
         )
         await conn.commit()
     return job_id
@@ -234,8 +239,9 @@ async def key_visible_to(user_id: str, key: str) -> bool:
             " (SELECT project_id FROM project_members WHERE user_id=%s)"
             " AND (ref_images ? %s OR ref_videos ? %s OR ref_audios ? %s"
             " OR audio_key = %s"
+            " OR sequence_board @> jsonb_build_array(jsonb_build_object('source', %s::text))"
             " OR keyframes @> jsonb_build_array(jsonb_build_object('key', %s::text)))"
-            " LIMIT 1", (user_id, key, key, key, key, key))).fetchone()
+            " LIMIT 1", (user_id, key, key, key, key, key, key))).fetchone()
     return row is not None
 
 
@@ -249,6 +255,7 @@ async def keys_in_project(project_id: str, keys: Iterable[str]) -> set[str]:
         rows = await (await conn.execute(
             "SELECT k FROM unnest(%s::text[]) AS k WHERE EXISTS (SELECT 1 FROM jobs"
             " WHERE project_id=%s AND (ref_images ? k OR ref_videos ? k OR ref_audios ? k"
+            " OR sequence_board @> jsonb_build_array(jsonb_build_object('source', k))"
             " OR audio_key = k OR keyframes @> jsonb_build_array(jsonb_build_object('key', k))))",
             (wanted, project_id))).fetchall()
     return {r["k"] for r in rows}
@@ -315,7 +322,7 @@ async def _discard_parts(deleted: list[dict]) -> None:
 async def delete_for(user_id: str, job_id: str) -> bool:
     async with connection() as conn:
         cur = await conn.execute(
-            "DELETE FROM jobs WHERE id=%s AND user_id=%s RETURNING id,user_id,sequence_done",
+            "DELETE FROM jobs WHERE id=%s AND user_id=%s RETURNING id,user_id,sequence_done,sequence_fixes",
             (job_id, user_id))
         deleted = await cur.fetchall()
         await conn.commit()
@@ -337,7 +344,7 @@ async def clear_finished_for(user_id: str, *, project_id: str | None = None) -> 
             " AND dismissed_at IS NULL", params)
         dropped = await conn.execute(
             f"DELETE FROM jobs WHERE {mine} AND status IN ('failed','cancelled')"
-            " RETURNING id,user_id,sequence_done", params)
+            " RETURNING id,user_id,sequence_done,sequence_fixes", params)
         deleted = await dropped.fetchall()
         await conn.commit()
     await _discard_parts(deleted)
@@ -356,7 +363,7 @@ async def clear_queued_for(user_id: str, *, project_id: str | None = None) -> in
     async with connection() as conn:
         cur = await conn.execute(
             f"DELETE FROM jobs WHERE {mine} AND status='queued'"
-            " RETURNING id,user_id,sequence_done", params)
+            " RETURNING id,user_id,sequence_done,sequence_fixes", params)
         deleted = await cur.fetchall()
         await conn.commit()
     await _discard_parts(deleted)
@@ -430,6 +437,64 @@ _FAIR_CTE = f"""
 """
 
 
+async def request_repair(job_id: str, index: int, prompt: str) -> bool:
+    # Re-check the moving boundary under the row lock. A request arriving
+    # during the final render must be claimed before the local join.
+    data = {"state": "pending", "index": index, "prompt": prompt, "token": secrets.token_hex(12)}
+    async with connection() as conn:
+        result = await conn.execute("""
+            UPDATE jobs SET sequence_repair=%s::jsonb
+            WHERE id=%s AND status IN ('queued','running')
+              AND sequence_done >= %s AND sequence_done < cardinality(sequence_plan)
+              AND COALESCE(sequence_repair->>'state','') NOT IN ('pending','running')
+              AND NOT (sequence_fixes ? %s)
+        """, (json.dumps(data), job_id, index+2, str(index)))
+        await conn.commit()
+    return result.rowcount == 1
+
+
+async def advance_checkpoint(job: dict, done: int) -> dict | None:
+    async with connection() as conn:
+        row = await (await conn.execute(f"""
+            UPDATE jobs SET sequence_done=%s, remote_id=NULL, attempts=0, error=NULL,
+                status=CASE WHEN cardinality(sequence_plan)=%s
+                         AND COALESCE(sequence_repair->>'state','') <> 'pending'
+                         THEN 'running' ELSE 'queued' END
+            WHERE id=%s AND status='running' AND sequence_done=%s
+            RETURNING {COLUMNS}
+        """, (done, done, job["id"], job["sequence_done"]))).fetchone()
+        await conn.commit()
+    return _shape(row)
+
+
+async def finish_repair(job: dict, *, success: bool) -> bool:
+    repair = job["sequence_repair"]
+    patch = {str(repair["index"]): repair["token"]} if success else {}
+    async with connection() as conn:
+        result = await conn.execute("""
+            UPDATE jobs SET status='queued', remote_id=NULL, attempts=0, error=NULL,
+                sequence_repair=%s::jsonb, sequence_fixes=sequence_fixes || %s::jsonb
+            WHERE id=%s AND status='running' AND sequence_repair->>'state'='running'
+                AND sequence_repair->>'token'=%s
+        """, (json.dumps({"state": "applied" if success else "failed", "index": repair["index"]}),
+              json.dumps(patch), job["id"], repair["token"]))
+        await conn.commit()
+    return result.rowcount == 1
+
+
+async def restore_checkpoint(job_id: str, index: int, token: str) -> bool:
+    async with connection() as conn:
+        result = await conn.execute("""
+            UPDATE jobs SET sequence_fixes=sequence_fixes - %s::text,
+                sequence_repair=CASE WHEN sequence_repair->>'index'=%s THEN NULL ELSE sequence_repair END
+            WHERE id=%s AND status IN ('queued','running') AND sequence_done < cardinality(sequence_plan)
+              AND COALESCE(sequence_repair->>'state','') NOT IN ('pending','running')
+              AND sequence_fixes->>%s=%s
+        """, (str(index), str(index), job_id, str(index), token))
+        await conn.commit()
+    return result.rowcount == 1
+
+
 async def claim_ready_sequence() -> dict[str, Any] | None:
     """A retry after the final checkpoint needs FFmpeg only, even on a cold server."""
     async with connection() as conn:
@@ -437,6 +502,7 @@ async def claim_ready_sequence() -> dict[str, Any] | None:
             UPDATE jobs SET status='running', started_at=now(), attempts=attempts+1
             WHERE id = (SELECT id FROM jobs WHERE status='queued' AND
                         sequence_done=cardinality(sequence_plan)
+                        AND COALESCE(sequence_repair->>'state','') NOT IN ('pending','running')
                         ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING {COLUMNS}
         """)).fetchone()
@@ -444,21 +510,26 @@ async def claim_ready_sequence() -> dict[str, Any] | None:
     return _shape(row)
 
 
-async def claim_next_queued() -> dict[str, Any] | None:
-    """Take the next queued job in fair-share order, atomically.
+async def claim_next_queued(*, preferred: str | None = None,
+                            reserved: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """Continue this pod's story, then use fair-share order between stories.
 
-    SKIP LOCKED rather than the SQLite version's BEGIN IMMEDIATE: it is the
-    Postgres idiom for a work queue and it does not make a second claimer wait on
-    the first, which matters because the caller is an event loop.
+    While a checkpoint is locked for a user edit, SKIP LOCKED must return
+    nothing for that pod instead of picking up a different story.
     """
     async with connection() as conn:
         row = await (await conn.execute(f"""
-            UPDATE jobs SET status='running', started_at=now(), attempts=attempts+1
+            UPDATE jobs SET status='running', started_at=now(), attempts=attempts+1,
+                sequence_repair=CASE WHEN sequence_repair->>'state'='pending'
+                  THEN jsonb_set(sequence_repair,'{{state}}','"running"') ELSE sequence_repair END
             WHERE id = (SELECT j.id FROM jobs j WHERE j.status='queued'
+                        AND NOT (j.id = ANY(%s::text[]))
+                        AND (j.id=%s OR NOT EXISTS (
+                             SELECT 1 FROM jobs pinned WHERE pinned.id=%s AND pinned.status='queued'))
                         ORDER BY {_turn('j')}, {_pos('j')}, j.id
                         FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING {COLUMNS}
-        """)).fetchone()
+        """, (list(reserved), preferred, preferred))).fetchone()
         await conn.commit()
     return _shape(row)
 

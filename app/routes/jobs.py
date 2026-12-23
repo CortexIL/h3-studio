@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import re
 import subprocess
 import time
 from pathlib import PurePosixPath
@@ -47,6 +48,14 @@ def split_prompts(text: str, mode: str | None) -> list[str]:
     return [text] if text else []
 
 
+class BoardScene(BaseModel, extra="forbid"):
+    kind: Literal["generate", "image", "clip"]
+    seconds: int = Field(ge=1, le=600, strict=True)
+    take: int = Field(default=10, ge=8, le=15, strict=True)
+    preset: Literal["sharp", "turbo", "balanced", "final"] = "sharp"
+    source: str | None = Field(default=None, max_length=256)
+
+
 class NewJobs(BaseModel):
     prompts: str = ""
     sequence: Literal["minute", "preview", "custom"] | None = None
@@ -54,6 +63,7 @@ class NewJobs(BaseModel):
     segment_lengths: list[int] = Field(default_factory=list, max_length=85)
     continuity: Literal["frame", "extend", "reference"] | None = None
     scenes: list[str] = Field(default_factory=list, max_length=85)
+    storyboard: list[BoardScene] | None = Field(default=None, min_length=1, max_length=85)
     split: str | None = None          # "single" (default) or "lines"
     seconds: int | None = None
     preset: str | None = None
@@ -152,8 +162,9 @@ async def _keyframes(user_id: str, project_id: str, body: "NewJobs",
 def _controls(body: "NewJobs") -> dict[str, Any]:
     """The clip's overrides, validated, as keyword arguments for the store."""
     try:
+        grid = sequence.render_size(body.width, body.height) if body.sequence else {}
         controls.validate(body.steps, body.shift_video, body.shift_audio,
-                          body.width, body.height)
+                          grid.get("width", body.width), grid.get("height", body.height))
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"steps": body.steps, "shift_video": body.shift_video,
@@ -252,7 +263,7 @@ async def _again(user_id: str, job: dict[str, Any]) -> str:
         user_id, job["prompt"], seconds=job["seconds"],
         sequence=job.get("sequence_done") is not None,
         sequence_plan=job.get("sequence_plan"), sequence_style=job.get("sequence_style"),
-        sequence_scenes=job.get("sequence_scenes"),
+        sequence_scenes=job.get("sequence_scenes"), sequence_board=job.get("sequence_board"),
         ref_images=job["ref_images"], mode=job["mode"], preset=job["preset"],
         keep_audio=job.get("keep_audio"),
         sound=job.get("sound"), music=job.get("music"),
@@ -266,7 +277,7 @@ async def _again(user_id: str, job: dict[str, Any]) -> str:
 
 
 @router.get("/jobs")
-async def list_jobs(limit: int = Query(default=jobs_store.FEED_LIMIT, ge=1,
+async def list_jobs(request: Request, limit: int = Query(default=jobs_store.FEED_LIMIT, ge=1,
                                        le=jobs_store.MAX_FEED_LIMIT),
                     scope: dict | None = Depends(project_scope),
                     user: dict = Depends(current_user)) -> dict[str, Any]:
@@ -282,26 +293,76 @@ async def list_jobs(limit: int = Query(default=jobs_store.FEED_LIMIT, ge=1,
     positions = await jobs_store.queue_positions_for(user["id"], project_id=pid)
     counts = await jobs_store.feed_counts_for(user["id"], project_id=pid)
     return {"jobs": [public_job(r, positions.get(r["id"]),
+                                rendering_slot=request.app.state.orch.rendering_slot(r["id"]),
                                 rights=rights(user["id"], r["user_id"], scope["my_role"])
                                 if scope else None) for r in rows],
             "counts": counts, "shown": len(rows), "limit": limit,
             "has_more": len(rows) < counts["all"]}
 
 
-async def _shaped(user: dict, job: dict[str, Any]) -> dict[str, Any]:
+async def _shaped(user: dict, job: dict[str, Any], request: Request) -> dict[str, Any]:
     position = (await jobs_store.queue_position(job["id"])
                 if job["status"] == "queued" else None)
     return public_job(job, position,
+                      rendering_slot=request.app.state.orch.rendering_slot(job["id"]),
                       rights=rights(user["id"], job["user_id"], job["my_role"]))
 
 
+def _board_rows(body: NewJobs) -> list[dict] | None:
+    return [s.model_dump() for s in body.storyboard] if body.storyboard else None
+
+
+async def _check_board(body: NewJobs, request: Request, user: dict, project: str):
+    rows = body.storyboard or []
+    if not rows:
+        return
+    if len(rows) != len(body.scenes):
+        raise HTTPException(400, "Every scene needs its own description")
+    keys = [s.source for s in rows if s.source]
+    if await allowed_keys(user["id"], project, keys) != keys:
+        raise HTTPException(400, "Scene media unavailable")
+    available = request.app.state.cfg.generation
+    for i, scene in enumerate(rows, 1):
+        if scene.kind != "clip" and not available.allows(scene.preset, is_developer(user)):
+            raise HTTPException(400, f"Scene {i}: unavailable preset")
+        if scene.kind == "generate":
+            if scene.source is not None:
+                raise HTTPException(400, f"Scene {i}: unexpected media")
+            continue
+        key = scene.source or ""
+        if scene.kind == "image":
+            if not key.endswith(".frame.png"):
+                raise HTTPException(400, f"Scene {i}: choose an opening image")
+        else:
+            match = re.fullmatch(r"uploads/[^/]+/[0-9a-f]{16}\.([pl]|fit)\.(\d{1,3})\.scene\.mp4", key)
+            if (not match or int(match[2]) < scene.seconds or
+                    (match[1] == "fit" and not (body.width and body.height)) or
+                    (match[1] != "fit" and match[1] != ("p" if (body.width or 1344) < (body.height or 768) else "l"))):
+                raise HTTPException(400, f"Scene {i}: clip is too short or has a different orientation")
+        if not await request.app.state.storage.head(key):
+            raise HTTPException(400, f"Scene {i}: source file unavailable")
+
+
 def _sequence_options(body: NewJobs):
+    if board := _board_rows(body):
+        total = sum(r["seconds"] for r in board)
+        if (body.sequence != "custom" or body.continuity != "frame" or body.ref_images
+                or body.segment_seconds is not None or body.segment_lengths
+                or body.seconds != total or total > 600 or body.preset not in sequence.QUALITIES
+                or body.mode not in (None, "t2v")):
+            raise HTTPException(400, "Check storyboard duration, aspect ratio and frame continuity")
+        steps = sequence.board_steps(board)
+        if len(steps) > 85:
+            raise HTTPException(400, "A storyboard can have up to 85 parts")
+        if any(not s.strip() or len(s.strip()) > 900 for s in body.scenes):
+            raise HTTPException(400, "Use 1 to 900 characters per scene")
+        return total, tuple(step["length"] for step in steps), "frame"
     if not body.sequence:
         if body.segment_seconds is not None or body.segment_lengths or body.scenes or body.continuity:
             raise HTTPException(400, "Choose continuous video to set scenes or take lengths")
         return None
-    if body.preset not in (None, "sharp", "turbo"):
-        raise HTTPException(400, "Continuous video supports Quick (turbo) and Sharp")
+    if body.preset is not None and body.preset not in sequence.QUALITIES:
+        raise HTTPException(400, "Choose Quick, Balanced, Sharp or Best")
     # Keep the timing of older clients. New composer requests frame explicitly.
     style = body.continuity or ("reference" if body.sequence == "minute" else "extend")
     if len(body.ref_images) > 1 or body.mode not in (None, "i2v" if body.ref_images else "t2v"):
@@ -337,10 +398,10 @@ async def add_jobs(body: NewJobs, request: Request,
     if options:
         if (body.split not in (None, "single") or body.count != 1 or len(prompts) != 1
                 or body.keyframes
-                or body.audio or body.ref_videos or body.ref_audios or body.effects
-                or body.steps or body.shift_video
-                or body.shift_audio):
-            raise HTTPException(400, "Continuous video needs one text prompt and the automatic settings")
+                or body.audio or body.ref_videos or body.ref_audios):
+            raise HTTPException(400, "Use one story and the continuous video controls")
+        if body.seed is not None and not 0 <= body.seed < 2**63:
+            raise HTTPException(400, "Invalid seed")
         limit = 800 if body.scenes else 1800
         if len(prompts[0]) > limit or max(len(body.music or ""), len(body.sound or "")) > 400:
             raise HTTPException(400, f"Use up to {limit} prompt characters and 400 per sound field")
@@ -356,6 +417,7 @@ async def add_jobs(body: NewJobs, request: Request,
     if mode not in MODES:
         raise HTTPException(400, f"unknown mode {mode!r}")
     refs = await allowed_keys(user["id"], project_id, body.ref_images)
+    await _check_board(body, request, user, project_id)
     if options and body.ref_images:
         if (refs != body.ref_images or not refs[0].endswith(".frame.png")
                 or not await request.app.state.storage.head(refs[0])):
@@ -380,6 +442,7 @@ async def add_jobs(body: NewJobs, request: Request,
                 sequence=bool(options), sequence_plan=options[1] if options else None,
                 sequence_style=options[2] if options else None,
                 sequence_scenes=[s.strip() for s in body.scenes] or None,
+                sequence_board=_board_rows(body),
                 sound=_direction(body.sound), music=_direction(body.music),
                 keyframes=keyframes, audio_key=audio_key, ref_videos=ref_videos,
                 ref_audios=ref_audios, effects=effects_mod.clean(body.effects),
@@ -433,7 +496,7 @@ async def save_start_frame(request: Request, user_id: str, data: bytes, *, video
         raise HTTPException(400, "Could not read the opening frame") from exc
     key = storage_mod.upload_key(user_id, ".frame.png")
     await request.app.state.storage.put(key, frame, "image/png")
-    return {"key": key, "name": PurePosixPath(key).name}
+    return {"key": key, "name": PurePosixPath(key).name, **sequence.source_dimensions(frame)}
 
 
 @router.post("/jobs/{job_id}/extend-source")
@@ -477,8 +540,45 @@ async def extend_source(job_id: str, request: Request, last_frame: bool = False,
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: str, user: dict = Depends(current_user)) -> dict[str, Any]:
-    return await _shaped(user, await _job_or_404(user, job_id))
+async def get_job(job_id: str, request: Request, user: dict = Depends(current_user)) -> dict[str, Any]:
+    return await _shaped(user, await _job_or_404(user, job_id), request)
+
+
+class RepairTake(BaseModel, extra="forbid"):
+    prompt: str = Field(min_length=1, max_length=900)
+
+
+async def _editable_take(user: dict, job_id: str, number: int) -> dict:
+    job = await _job_or_404(user, job_id, "manage")
+    require(job, "make")
+    if not sequence.repairable(job, number-1):
+        raise HTTPException(409, "Choose a generated middle take with two saved neighbors before assembly")
+    return job
+
+
+@router.post("/jobs/{job_id}/takes/{number}/repair")
+async def repair_take(job_id: str, number: int, body: RepairTake, request: Request,
+                      user: dict = Depends(current_user)):
+    job = await _editable_take(user, job_id, number)
+    prompt = body.prompt.strip()
+    if not prompt:
+        raise HTTPException(400, "Describe the replacement action")
+    _, preset = sequence.repair_settings(job, number-1)
+    if not request.app.state.cfg.generation.allows(preset, is_developer(user)):
+        raise HTTPException(400, "Take quality unavailable")
+    if not await jobs_store.request_repair(job_id, number-1, prompt):
+        raise HTTPException(409, "A repair is in progress or this take is locked")
+    return {"ok": True}
+
+
+@router.delete("/jobs/{job_id}/takes/{number}/repair")
+async def restore_take(job_id: str, number: int, request: Request, user: dict = Depends(current_user)):
+    job = await _editable_take(user, job_id, number)
+    token = job["sequence_fixes"].get(str(number-1))
+    if not token or not await jobs_store.restore_checkpoint(job_id, number-1, token):
+        raise HTTPException(409, "Take is locked or already original")
+    await request.app.state.storage.delete(sequence.repair_key(job, token))
+    return {"ok": True}
 
 
 @router.patch("/jobs/{job_id}")
@@ -531,7 +631,7 @@ async def patch_job(job_id: str, body: JobPatch, request: Request,
                       output_key=None, finished_at=None)
     await jobs_store.update(job_id, **fields)
     return {"ok": True, "requeued": requeued,
-            "job": await _shaped(user, await jobs_store.get_for(user["id"], job_id))}
+            "job": await _shaped(user, await jobs_store.get_for(user["id"], job_id), request)}
 
 
 @router.post("/jobs/again-all")
@@ -703,21 +803,44 @@ async def delete_job(job_id: str, user: dict = Depends(current_user)) -> dict[st
     return {"ok": True, "hidden": False}
 
 
+@router.get("/sequence/resources")
+async def sequence_resources(request: Request):
+    return {"pods": await request.app.state.orch.sequence_resources()}
+
+
 @router.post("/estimate")
 async def estimate(body: NewJobs, request: Request) -> dict[str, Any]:
     cfg = request.app.state.cfg
     prompts = split_prompts(body.prompts, body.split)
     clips = max(1, len(prompts)) * max(1, min(MAX_TAKES, body.count))
     # Priced on what will actually render: the preset with the clip's overrides.
-    preset = controls.effective(cfg.generation.preset(body.preset), _controls(body))
+    overrides = _controls(body)
+    if body.sequence:
+        overrides.update(sequence.render_size(body.width, body.height))
+    preset = controls.effective(cfg.generation.preset(body.preset), overrides)
     seconds = body.seconds or cfg.generation.default_seconds
     gpu = cfg.runpod.gpu_preference[0] if cfg.runpod.gpu_preference else ""
     if options := _sequence_options(body):
         target, plan, style = options
+        if board := _board_rows(body):
+            steps = sequence.board_steps(board)
+            rendered = [s for s in steps if s["preset"]]
+            # Weight each take by its actual step count. Imported footage adds no GPU time.
+            equivalent = sum(s["length"] * (body.steps or cfg.generation.preset(s["preset"]).steps)
+                             for s in rendered) / preset.steps
+            quote = estimate_batch(gpu, 1, preset, equivalent, cfg, max_pods=1)
+            if not rendered:
+                for field in ("cost_usd", "cost_per_clip_usd", "render_minutes", "startup_minutes",
+                              "minutes_per_clip", "total_minutes", "pods"):
+                    quote[field] = 0
+            return {**quote, "clips": 1, "renders": len(rendered), "sequence_plan": plan,
+                    "seconds": target, "continuity": style, "preset": body.preset,
+                    "board_presets": [s["preset"] for s in steps],
+                    "visible_frames": [s["visible"] * sequence.FPS for s in steps]}
         quality = sequence.take_preset(body.preset, style, 0)
         following = sequence.take_preset(body.preset, style, 1)
-        opening = controls.effective(cfg.generation.preset(quality), _controls(body))
-        rest = controls.effective(cfg.generation.preset(following), _controls(body))
+        opening = controls.effective(cfg.generation.preset(quality), overrides)
+        rest = controls.effective(cfg.generation.preset(following), overrides)
         # estimate_batch scales linearly in seconds. Charge boot only once and
         # account for the extra steps of the reference model on later takes.
         equivalent = plan[0] + sum(plan[1:]) * rest.steps / opening.steps

@@ -112,6 +112,8 @@ def parse(text: str, suffix: str) -> list[dict[str, Any]]:
     if suffix == ".json":
         jobs = _parse_json(text)
     else:
+        if text.lstrip().upper().startswith("CONTINUITY") and "SCENE 1" in text.upper() and "|" in text:
+            raise ValueError("Open Continuous video to import a scene script")
         jobs = [_job({"prompt": line.strip()}, {})
                 for line in text.splitlines()
                 if line.strip() and not line.lstrip().startswith("#")]
@@ -134,6 +136,8 @@ def _parse_json(text: str) -> list[dict[str, Any] | None]:
     if isinstance(data, list):
         raw, defaults = data, {}
     elif isinstance(data, dict):
+        if data.get("format") in ("h3-continuous-v1", "h3-storyboard-v1"):
+            raise ValueError("Open Continuous video to import this story")
         raw = data.get("jobs") or data.get("prompts") or []
         defaults = data.get("defaults") or {}
         if not isinstance(raw, list):
@@ -176,6 +180,9 @@ async def unpack_zip(
         raise ValueError(f"that .zip could not be opened: {e}") from e
 
     with zf:
+        if any(PurePosixPath(item.filename.replace("\\", "/")).name.lower() == "sequence.json"
+               for item in zf.infolist()):
+            raise ValueError("Open Continuous video to import a story ZIP")
         for info in zf.infolist():
             if info.is_dir():
                 continue

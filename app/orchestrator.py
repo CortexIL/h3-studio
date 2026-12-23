@@ -34,7 +34,7 @@ import time
 from pathlib import PurePosixPath
 from typing import Any, Callable
 
-from . import sequence
+from . import sequence, sequence_review
 from .backends import Backend, PodStatus
 from .config import Config
 from .store import ORCHESTRATOR_LOCK_KEY, get_pool, try_advisory_lock
@@ -44,7 +44,6 @@ from .store import jobs, kv, runs
 log = logging.getLogger("h3studio.orchestrator")
 
 MAX_ATTEMPTS = 3          # a job that fails 3 times is a bad job, not bad luck
-MAX_INFLIGHT = 2          # keep ComfyUI's own queue fed so the GPU never idles
 TICK_SECONDS = 3.0
 
 # The most pods the admin may ask for at once. Each is a separate bill, and the
@@ -111,6 +110,7 @@ class PodSlot:
         self.primary = primary
         self.status = PodStatus()
         self.run_id: str | None = None
+        self.story: str | None = None  # Reserved through checkpoints on this live pod.
         self.retry_at: float = 0.0
         self.last_busy: float = time.time()
         # A pod starting in the background while others keep rendering.
@@ -732,31 +732,48 @@ class Orchestrator:
 
     # ---------- work ----------
 
+    async def sequence_resources(self) -> list[dict]:
+        """Read ready GPUs only. A preview must never start or reserve a pod."""
+        async def read(slot):
+            stats = {}
+            read_memory = getattr(slot.backend, "memory_snapshot", None)
+            if read_memory:
+                try:
+                    stats = await asyncio.wait_for(read_memory(), timeout=2.5)
+                except Exception:
+                    pass  # Unknown is different from zero available memory.
+            return {"slot": slot.number, "gpu": slot.gpu, "busy": bool(self._load(slot)), **stats}
+        return list(await asyncio.gather(*(read(slot) for slot in self.slots if slot.ready)))
+
+    def rendering_slot(self, job_id: str) -> int | None:
+        """Expose the local slot number only while a render is in flight."""
+        slot = self._placed.get(job_id)
+        return slot.number if slot else None
+
     def _load(self, slot: PodSlot) -> int:
         return sum(1 for s in self._placed.values() if s is slot)
 
-    def _free_slot(self) -> PodSlot | None:
-        """The least busy pod that can take another prompt.
-
-        One prompt per pod while there are several: a second one waiting in a
-        busy pod's own queue would sit there while a pod that came up a minute
-        later does nothing.
-        """
-        several = sum(1 for s in self.slots if s.active) > 1
-        per_pod = 1 if several else MAX_INFLIGHT
-        ready = [s for s in self.slots if s.ready and self._load(s) < per_pod]
-        if not ready:
-            return None
-        return min(ready, key=lambda s: (self._load(s), s.number))
-
     async def _dispatch(self) -> None:
-        while (slot := self._free_slot()) is not None:
-            job = await jobs.claim_next_queued()
+        # Do not put a second story in ComfyUI's own queue, even with one
+        # pod. Claim a continuation first and exclude other pods' reservations.
+        for slot in sorted(self.slots, key=lambda s: (s.story is None, s.number)):
+            if not slot.ready or self._load(slot):
+                continue
+            reserved = tuple(s.story for s in self.slots if s is not slot and s.story and s.ready)
+            job = await jobs.claim_next_queued(preferred=slot.story, reserved=reserved)
             if job is None:
-                return
+                # A short row lock can defer the claim for a tick. Keep the
+                # same reservation until the checkpoint is actually finished.
+                pinned = await jobs.get_any(slot.story) if slot.story else None
+                if not pinned or pinned["status"] not in ("queued", "running"):
+                    slot.story = None
+                continue
+            slot.story = job["id"] if job.get("sequence_done") is not None else None
             backend = slot.backend
             stage = "preparing"
             try:
+                if job.get("sequence_done") is not None and await self._recover_take(job):
+                    continue
                 preset = self.cfg.generation.preset(job.get("preset"))
                 names: list[str] = []
                 # Sequence preparation uploads only the opening or the previous
@@ -802,11 +819,16 @@ class Orchestrator:
                     audio_name = await backend.upload_image(data, name)
                 stage = "submitting to the GPU"
                 if job.get("sequence_done") is not None:
-                    if job["sequence_done"] == len(job["sequence_plan"]):
+                    if sequence.repair_running(job):
+                        stage = "preparing repair anchors"
+                        job = await sequence_review.prepare_repair(job, self.storage, backend)
+                        audio_name = job.get("audio_name")
+                    elif job["sequence_done"] == len(job["sequence_plan"]):
                         await self._assemble(job)
                         continue
-                    stage = "preparing continuity guides"
-                    job = await sequence.prepare(job, self.storage, backend)
+                    else:
+                        stage = "preparing continuity guides"
+                        job = await sequence.prepare(job, self.storage, backend)
                     names = job["ref_images"]
                     keyframes = job.get("keyframes") or []
                     current = await jobs.get_any(job["id"])
@@ -877,29 +899,89 @@ class Orchestrator:
                 await self._fail_or_retry(job, res.error or "unknown failure")
                 continue
             video = res.video or b""
-            if job.get("sequence_done") is not None:
+            if sequence.repair_running(job):
+                await self._complete_repair(job, video)
+            elif job.get("sequence_done") is not None:
                 await self._checkpoint(job, video)
             else:
                 await self._finish(job, video, res.filename or "clip.mp4")
+
+    async def _complete_repair(self, job: dict, video: bytes) -> None:
+        key = sequence.repair_key(job, job["sequence_repair"]["token"])
+        try:
+            fixed = await sequence_review.fit_repair(job, self.storage, video)
+            await self.storage.put(key, fixed, "video/mp4")
+        except Exception:
+            log.warning("Repair failed on %s. Keeping the original take.", job["id"], exc_info=True)
+            await jobs.finish_repair(job, success=False)
+            return
+        if not await jobs.finish_repair(job, success=True):
+            await self.storage.delete(key)
+
+    async def _recover_take(self, job: dict) -> bool:
+        """Recover a completed upload even if the server died before committing its cursor."""
+        index = job["sequence_done"]
+        fixing = sequence.repair_running(job)
+        read = getattr(self.storage, "checkpoint", None)
+        if not read or (not fixing and index >= len(job["sequence_plan"])):
+            return False
+        key = (sequence.repair_key(job, job["sequence_repair"]["token"]) if fixing
+               else sequence.part_key(job, index))
+        try:
+            data = await read(key)
+            if data is None:
+                return False
+            if fixing:
+                # Repair keys are private to a single request. They are only
+                # written after both anchors, duration and audio were verified.
+                await jobs.finish_repair(job, success=True)
+            else:
+                await asyncio.to_thread(sequence.check_take, data, job["sequence_plan"][index],
+                                        job.get("width"), job.get("height"))
+                await self._commit_take(job, key)
+        except Exception as exc:
+            await jobs.update_if(job["id"], "running", status="failed", finished_at=time.time(),
+                                 error=f"Saved take could not be verified. Retry when storage is ready. {type(exc).__name__}")
+        return True
 
     async def _checkpoint(self, job: dict[str, Any], video: bytes) -> None:
         i = job["sequence_done"]
         plan = job["sequence_plan"]
         key = sequence.part_key(job, i)
         try:
-            await asyncio.to_thread(sequence.check_take, video, plan[i])
-            await self.storage.put(key, video, "video/mp4")
+            await asyncio.to_thread(sequence.check_take, video, plan[i], job.get("width"), job.get("height"))
         except Exception as exc:
             await self._fail_or_retry(job, f"take {i+1} failed: {str(exc)[:240]}")
             return
-        last = i + 1 == len(plan)
-        saved = await jobs.update_if(job["id"], "running", sequence_done=i+1,
-                                     status="running" if last else "queued",
-                                     remote_id=None, attempts=0, error=None)
+        # Retry the write with the existing bytes before giving up on this
+        # take. A storage failure is not a reason to bill a new GPU render.
+        for attempt in range(3):
+            try:
+                await self.storage.put(key, video, "video/mp4")
+                break
+            except Exception:
+                if attempt == 2:
+                    await jobs.update_if(job["id"], "running", status="failed", finished_at=time.time(),
+                                         error=f"Could not save take {i+1}. Earlier takes are still saved.")
+                    return
+                await asyncio.sleep(0.25 * 2**attempt)
+        try:
+            await self._commit_take(job, key)
+        except Exception:
+            log.exception("Saved take %s awaiting cursor recovery", i + 1)
+            await jobs.update_if(job["id"], "running", status="queued", remote_id=None)
+
+    async def _commit_take(self, job: dict, key: str) -> None:
+        i = job["sequence_done"]
+        done = sequence.next_render(job.get("sequence_board"), i + 1)
+        saved = await jobs.advance_checkpoint(job, done)
         if not saved:
-            await self.storage.delete(key)
-        elif last:
-            await self._assemble({**job, "sequence_done": i+1, "attempts": 0})
+            # A handover can requeue the row between storage and commit. Leave
+            # the object for the new leader, unless the job was deleted.
+            if not await jobs.get_any(job["id"]):
+                await self.storage.delete(key)
+        elif saved["status"] == "running":
+            await self._assemble(saved)
 
     async def _assemble(self, job: dict[str, Any]) -> None:
         try:
@@ -961,9 +1043,17 @@ class Orchestrator:
             self._last_error = f"cancel did not reach the GPU: {str(e)[:200]}"
 
     async def _fail_or_retry(self, job: dict[str, Any], error: str) -> None:
+        if sequence.repair_running(job):
+            # An optional edit must never discard progress or cause more paid
+            # attempts on its own. Continue with the original checkpoint.
+            await jobs.finish_repair(job, success=False)
+            return
         # Guarded on 'running' so a job cancelled mid-render is not resurrected
         # by its own failure.
-        if job.get("attempts", 0) < MAX_ATTEMPTS:
+        exhausted = job.get("sequence_done") is not None and any(
+            msg in error.lower() for msg in ("out of memory", "vram grow failed", "outofmemoryerror",
+                                              "cuda_error_out_of_memory"))
+        if job.get("attempts", 0) < MAX_ATTEMPTS and not exhausted:
             await jobs.update_if(job["id"], "running", status="queued", error=error,
                                  remote_id=None)
         else:
@@ -1023,6 +1113,7 @@ class Orchestrator:
     async def _close_slot(self, slot: PodSlot, reason: str) -> None:
         """Stop one pod, close its session row, and requeue what it was rendering."""
         log.info("stopping GPU %d: %s", slot.number, reason)
+        slot.story = None
         await self._cancel_boot(slot)
         # Anything mid-render dies with the pod. Put it back in the queue rather
         # than leaving it 'running' until the process restarts - a running job

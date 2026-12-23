@@ -64,10 +64,12 @@ def _who(row: dict[str, Any], rights: dict[str, bool] | None) -> dict[str, Any]:
 
 
 def public_job(row: dict[str, Any], queue_position: int | None = None, *,
+               rendering_slot: int | None = None,
                rights: dict[str, bool] | None = None) -> dict[str, Any]:
     return {
         "id": row["id"],
         "status": row["status"],
+        **({"rendering_slot": rendering_slot} if rendering_slot and row["status"] == "running" else {}),
         "prompt": row["prompt"],
         "label": row.get("label"),
         # An upscale references the finished clip it enlarges - a video under
@@ -76,8 +78,9 @@ def public_job(row: dict[str, Any], queue_position: int | None = None, *,
         "source_job_id": row.get("source_job_id"),
         "upscale_factor": row.get("upscale_factor"),
         "seconds": row["seconds"],
+        **(_review_status(row) if row.get("sequence_done") is not None else {}),
         **({k: row.get(k) for k in ("sequence_done", "sequence_plan", "sequence_style",
-                                    "sequence_scenes")} if row.get("sequence_done") is not None else {}),
+                                    "sequence_scenes", "sequence_board")} if row.get("sequence_done") is not None else {}),
         "seed": row.get("seed"),
         "mode": row["mode"],
         "keep_audio": row.get("keep_audio"),
@@ -106,6 +109,16 @@ def public_job(row: dict[str, Any], queue_position: int | None = None, *,
     }
 
 
+def _review_status(row: dict[str, Any]) -> dict[str, Any]:
+    from .. import sequence
+    repair = row.get("sequence_repair")
+    return {
+        "sequence_frames": sequence.job_counts(row),
+        "sequence_fixed": sorted(int(i) for i in (row.get("sequence_fixes") or {})),
+        "sequence_repair": ({"state": repair["state"], "index": repair["index"]} if repair else None),
+    }
+
+
 def public_clip(row: dict[str, Any], *, rights: dict[str, bool] | None = None) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -118,7 +131,7 @@ def public_clip(row: dict[str, Any], *, rights: dict[str, bool] | None = None) -
         "upscale_factor": row.get("upscale_factor"),
         "seconds": row["seconds"],
         **({k: row.get(k) for k in ("sequence_done", "sequence_plan", "sequence_style",
-                                    "sequence_scenes")} if row.get("sequence_done") is not None else {}),
+                                    "sequence_scenes", "sequence_board")} if row.get("sequence_done") is not None else {}),
         "seed": row.get("seed"),
         "preset": row["preset"],
         "mode": row["mode"],

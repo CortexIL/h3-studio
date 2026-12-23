@@ -75,15 +75,20 @@ export interface Keyframe {
 export interface Job {
   id: string
   status: JobStatus
+  rendering_slot?: number
   prompt: string
   /** What people call the clip ("PERF-025-U01-B"): a batch's `name`, or its picture's filename. Never sent to the model. */
   label: string | null
   ref_images: string[]
   seconds: number
   sequence_done?: number
+  sequence_frames?: number[]
+  sequence_fixed?: number[]
+  sequence_repair?: { state: 'pending' | 'running' | 'applied' | 'failed'; index: number } | null
   sequence_plan?: number[]
   sequence_style?: 'frame' | 'extend' | 'reference'
   sequence_scenes?: string[] | null
+  sequence_board?: BoardItem[] | null
   seed: number | null
   mode: Mode
   preset: string
@@ -136,6 +141,7 @@ export interface Clip {
   sequence_plan?: number[]
   sequence_style?: 'frame' | 'extend' | 'reference'
   sequence_scenes?: string[] | null
+  sequence_board?: BoardItem[] | null
   seed: number | null
   preset: string
   mode: Mode
@@ -198,7 +204,16 @@ export interface JobsPage {
   has_more?: boolean
 }
 
+export interface BoardItem {
+  kind: 'generate' | 'image' | 'clip'
+  seconds: number
+  take: number
+  preset: 'sharp' | 'turbo' | 'balanced' | 'final'
+  source?: string | null
+}
+
 export interface NewJobsBody {
+  storyboard?: BoardItem[]
   sequence?: 'minute' | 'preview' | 'custom'
   segment_seconds?: number
   segment_lengths?: number[]
@@ -232,6 +247,7 @@ export interface Estimate {
   renders?: number
   sequence_plan?: number[]
   visible_frames?: number[]
+  board_presets?: Array<string | null>
   continuity?: 'frame' | 'extend' | 'reference'
   seconds?: number
   clips: number

@@ -24,7 +24,7 @@ interface SourceCut {
 }
 
 export function ExtendSourceDialog({ open, onOpenChange, onFrame }: {
-  onFrame?: (key: string) => void
+  onFrame?: (key: string, dimensions: { width: number; height: number }) => void
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
@@ -48,10 +48,10 @@ export function ExtendSourceDialog({ open, onOpenChange, onFrame }: {
       if (onFrame) {
         const controller = new AbortController()
         pending.current = controller
-        const frame = await request<{ key: string }>(url + '?last_frame=true', { method: 'POST', signal: controller.signal })
+        const frame = await request<{ key: string; width: number; height: number }>(url + '?last_frame=true', { method: 'POST', signal: controller.signal })
         if (controller.signal.aborted) return
         if (!frame.key.endsWith('.png')) throw new Error(t('seq.sourceError'))
-        onFrame(frame.key)
+        onFrame(frame.key, { width: frame.width, height: frame.height })
         onOpenChange(false)
         return
       }

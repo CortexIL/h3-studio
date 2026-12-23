@@ -6,6 +6,7 @@ never by the shape of a key the browser claims to own.
 from __future__ import annotations
 
 import mimetypes
+import subprocess
 from pathlib import PurePosixPath
 from urllib.parse import quote
 from typing import Any
@@ -15,7 +16,7 @@ from fastapi import (APIRouter, Depends, File, HTTPException, Query, Request,
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from .. import batch
+from .. import batch, sequence, sequence_review
 from .. import storage as storage_mod
 from ..modes import NO_AUDIO_GUIDE
 from ..sinks import (AUDIO_SUFFIXES, audio_track_bytes, clip_names,
@@ -73,6 +74,26 @@ async def upload_start_frame(request: Request, file: UploadFile = File(...),
     if len(data) > limit:
         raise HTTPException(413, f"File exceeds {limit // (1024*1024)} MB")
     return await save_start_frame(request, user["id"], data, video=video)
+
+
+@router.post("/upload/scene-clip")
+async def upload_scene_clip(request: Request, file: UploadFile = File(...), portrait: bool = False, fit: bool = False,
+                            user: dict = Depends(current_user)) -> dict[str, Any]:
+    if PurePosixPath(file.filename or "").suffix.lower() not in VIDEO_SUFFIXES:
+        raise HTTPException(400, "Choose MP4, MOV, M4V or WebM")
+    data = await file.read(MAX_VIDEO_BYTES + 1)
+    if len(data) > MAX_VIDEO_BYTES:
+        raise HTTPException(413, "Clip exceeds 128 MB")
+    try:
+        size: dict[str, int] = {}
+        normalized, seconds = await run_in_threadpool(
+            sequence.normalize_clip, data, None if fit else portrait, source_size=size if fit else None)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(400, "Choose a readable clip between 1 and 600 seconds") from exc
+    tag = "fit" if fit else ("p" if portrait else "l")
+    key = storage_mod.upload_key(user["id"], f".{tag}.{seconds}.scene.mp4")
+    await request.app.state.storage.put(key, normalized, "video/mp4")
+    return {"key": key, "seconds": seconds, **size}
 
 
 @router.post("/upload/video")
@@ -172,6 +193,25 @@ async def get_image(key: str, request: Request,
     return Response(data,
                     media_type=mimetypes.guess_type(key)[0] or "application/octet-stream",
                     headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
+@router.get("/jobs/{job_id}/takes/{number}/preview")
+async def preview_take(job_id: str, number: int, request: Request, original: bool = False,
+                       user: dict = Depends(current_user)):
+    job = await jobs_store.get_for(user["id"], job_id)
+    if not job or job["status"] == "done" or not 1 <= number <= (job.get("sequence_done") or 0):
+        raise HTTPException(404, "No saved take")
+    i = number - 1
+    key = (sequence.part_key(job, i) if original and str(i) in job["sequence_fixes"]
+           else sequence.input_key(job, i))
+    try:
+        data = await request.app.state.storage.get(key)
+        data = await run_in_threadpool(sequence_review.preview, data, job, i)
+    except storage_mod.ObjectMissing:
+        raise HTTPException(404, "Take unavailable. Check the finished video.")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(422, "Preview unavailable") from exc
+    return Response(data, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/video/{job_id}")

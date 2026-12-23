@@ -5,13 +5,18 @@ import { beforeEach, expect, test } from 'vitest'
 
 import type { NewJobsBody } from '@/api/types'
 import { renderWithProviders } from '@/test/render'
+import { makeStatus } from '@/test/factories'
 import { server } from '@/test/server'
 
 import { SequencePanel } from './SequencePanel'
 import { useCompose } from './composeStore'
-import { defaults, grokPrompt, parseScript, timeline } from './sequence'
+import { defaults, scriptTemplate, parseScript, timeline } from './sequence'
 
 beforeEach(() => {
+  server.use(
+    http.get('/api/status', () => HttpResponse.json(makeStatus())),
+    http.get('/api/sequence/resources', () => HttpResponse.json({ pods: [] })),
+  )
   useCompose.setState({ timing: defaults, sound: '', music: '', sequence: 'minute', prompt: 'red sailboat\nenters the bay', portrait: false, keepAudio: true, split: 'lines', takes: 8 })
 })
 
@@ -38,11 +43,11 @@ test('submits one sequence despite old split, takes or duration settings', async
   await user.click(submit)
   await waitFor(() => expect(sent).toHaveLength(1))
   expect(sent[0]).toMatchObject({ count: 1, seconds: 60, mode: 't2v', preset: 'sharp', sequence: 'custom', segment_seconds: 10, continuity: 'frame', split: 'single', prompts: 'red sailboat\nenters the bay' })
-  await user.click(screen.getByRole('button', { name: 'Quick' }))
+  await user.selectOptions(screen.getByRole('combobox', { name: /quality/i }), 'turbo')
   expect(submit).toBeDisabled()
   expect(screen.getByText(/Quick can distort/)).toBeVisible()
   await user.click(screen.getByRole('button', { name: /Continuity test/ }))
-  await user.click(screen.getByRole('switch', { name: 'Portrait video' }))
+  await user.click(screen.getByRole('button', { name: 'Portrait' }))
   const preview = screen.getByRole('button', { name: 'Create 9-second test' })
   await waitFor(() => expect(preview).toBeEnabled())
   await user.click(preview)
@@ -59,11 +64,11 @@ test('custom plans remain frame-exact with mixed durations and indexed scenes', 
   expect(mixed.plan).toEqual([8,12,15])
   expect(mixed.ranges[0]).toEqual({ first: 1, end: 2, startTime: '00:00', endTime: '00:19.083' })
   expect(mixed.ranges[1]?.startTime).toBe('00:19.083')
-  expect(grokPrompt(mixed,'boat')).toContain('Scene 2 — 00:19.083 to 00:26')
+  expect(scriptTemplate(mixed,'boat')).toContain('Scene 2 — 00:19.083 to 00:26')
   expect(parseScript('CONTINUITY | x\nMUSIC | y\nSOUND | z\nSCENE 2 | out of order', 2)).toBeNull()
 })
 
-test('edits take lengths and imports Grok directions into the individual scene fields', async () => {
+test('edits take lengths and imports script directions into the individual scene fields', async () => {
   server.use(http.post('/api/estimate', () => HttpResponse.json({ clips: 1 })))
   const user = userEvent.setup()
   renderWithProviders(<SequencePanel />)
@@ -71,8 +76,8 @@ test('edits take lengths and imports Grok directions into the individual scene f
   await user.click(screen.getByText('Adjust individual takes'))
   await user.selectOptions(screen.getByRole('combobox', { name: 'Take 1' }), '8')
   expect(useCompose.getState().timing.lengths.slice(0, 2)).toEqual([8, 15])
-  await user.click(screen.getByText('Paste a Grok script'))
-  await user.click(screen.getByLabelText('Paste a Grok script'))
+  await user.click(screen.getByText('Import script'))
+  await user.click(screen.getByLabelText('Import script'))
   await user.paste('CONTINUITY | Blue boat\nMUSIC | piano\nSOUND | waves\nSCENE 1 | Leaves\nSCENE 2 | Returns')
   await user.click(screen.getByRole('button', { name: 'Replace story, sound and scenes' }))
   expect(screen.getByLabelText('Scene 1')).toHaveValue('Leaves')
@@ -86,8 +91,8 @@ test('a minute takes six renders with direct start frames', () => {
   const timing = timeline(defaults, false)
   expect(timing.visible).toEqual(Array(6).fill(240))
   expect(timing.ranges[2]?.startTime).toBe('00:40')
-  expect(grokPrompt(timing, 'boat', true)).toContain('supplied picture')
-  expect(grokPrompt(timing, 'boat')).not.toContain('22-frame overlap')
+  expect(scriptTemplate(timing, 'boat', true)).toContain('supplied picture')
+  expect(scriptTemplate(timing, 'boat')).not.toContain('22-frame overlap')
 })
 
 test('a file supplies one start frame and removing it restores text mode', async () => {
@@ -152,7 +157,7 @@ test('a stale Sharp quote cannot start a Quick sequence', async () => {
   renderWithProviders(<SequencePanel />)
   const submit = screen.getByRole('button', { name: 'Create video · 01:00' })
   await waitFor(() => expect(submit).toBeEnabled())
-  await user.click(screen.getByRole('button', { name: 'Quick' }))
+  await user.selectOptions(screen.getByRole('combobox', { name: /quality/i }), 'turbo')
   expect(await screen.findByText(/Check the server version/)).toBeVisible()
   expect(submit).toBeDisabled()
 })

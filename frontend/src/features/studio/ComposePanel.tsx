@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils'
 import type { Block, RefTile } from './composeStore'
 import { SECONDS, TAKES, blockedBy, clipCount, draftOf, tilesUsedBy, toPayload, useCompose, DEFAULT_SHIFT, SHIFT, STEPS, controlsError, controlsPayload, MAX_SHOTS, MIN_SECONDS_PER_SHOT, newShot, promptText, type Shot, type Split, type Transition, MAX_KEYFRAMES, keyframesError, MAX_REF_IMAGES, MAX_REF_MEDIA, EFFECTS, MAX_EFFECTS } from './composeStore'
 import { ExtendSourceDialog } from './ExtendSourceDialog'
+import { CreateHeader } from './CreateHeader'
 import { useFilePaste, useReferenceUploads } from './useReferenceUploads'
 
 // What each mode asks for, said in the picker so the block below is never a surprise.
@@ -351,21 +352,7 @@ export function ComposePanel() {
       onDragLeave={() => setDragDepth((d) => Math.max(0, d - 1))}
       onDrop={onDrop}
     >
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
-        <h2 className="text-sm font-semibold">{t('compose.title')}</h2>
-        <div className="flex-1" />
-        <Button variant="outline" size="sm" onClick={() => s.setSequence('minute')}>
-          <Sparkles className="size-4" />{t('seq.open')}
-        </Button>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-8" onClick={clear} aria-label={t('compose.clearForm')}>
-              <X className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t('compose.clearTip')}</TooltipContent>
-        </Tooltip>
-      </header>
+      <CreateHeader onClear={clear} disabled={add.isPending} />
 
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-x-hidden overflow-y-auto p-4">
         {/* Mode comes first: it decides what the block under it asks for. */}
@@ -744,7 +731,7 @@ function ShapePicker({ config }: { config: PublicConfig | undefined }) {
  *  chips sat between the description and everything below it; the count beside
  *  the heading means a folded list still cannot hide an effect that is on.
  */
-function EffectsPicker() {
+export function EffectsPicker() {
   const t = useT()
   const effects = useCompose((s) => s.effects)
   const toggle = useCompose((s) => s.toggleEffect)
@@ -941,14 +928,14 @@ function LevelPicker({ id, label, help, levels, value, fallback, min, max, step,
 
 /** Detail, motion, sound variation and the seed, as plain choices. Collapsed by
  *  default: a clip that never opens this renders exactly as the quality says. */
-function FineTuning({ preset }: { preset: Preset | undefined }) {
+export function FineTuning({ preset, sequence = false, quickMode = false }: { preset: Preset | undefined; sequence?: boolean; quickMode?: boolean }) {
   const t = useT()
   const s = useCompose()
   const [open, setOpen] = useState(
     () => s.steps !== null || s.shiftVideo !== null || s.shiftAudio !== null || s.width !== null || s.seed !== null,
   )
-  const error = controlsError(s)
-  const quick = s.preset === 'turbo'
+  const error = controlsError(sequence ? { ...s, width: null, height: null } : s)
+  const quick = sequence ? quickMode : s.preset === 'turbo'
   return (
     <div className="col-span-2 rounded-md border">
       <button
@@ -1035,7 +1022,7 @@ function FineTuning({ preset }: { preset: Preset | undefined }) {
               onChange={(e) => s.setControls({ seed: parseNumber(e.target.value, true) })}
               className="h-8 w-44"
             />
-            {s.seed !== null && s.takes > 1 ? <p className="text-2xs text-muted-foreground">{t('compose.tune.seedTakes')}</p> : null}
+            {!sequence && s.seed !== null && s.takes > 1 ? <p className="text-2xs text-muted-foreground">{t('compose.tune.seedTakes')}</p> : null}
           </div>
           {error ? <p className="text-xs text-destructive">{error}</p> : null}
         </div>

@@ -39,6 +39,7 @@ import { downloadUrl } from '@/lib/media'
 import { cn } from '@/lib/utils'
 
 import { useCompose } from './composeStore'
+import { TakeReview } from './TakeReview'
 
 function Stage({ job, onRetry }: { job: Job; onRetry?: () => void }) {
   const t = useT()
@@ -60,6 +61,9 @@ function Stage({ job, onRetry }: { job: Job; onRetry?: () => void }) {
     )
   }
   const firstRef = job.ref_images[0]
+  const saved = job.sequence_done ?? 0
+  const total = job.sequence_plan?.length ?? 0
+  const repair = job.sequence_repair
   return (
     // Nothing to watch yet, so no need for a full 16:9 box: short when
     // stacked, and as tall as the details beside it otherwise.
@@ -72,20 +76,24 @@ function Stage({ job, onRetry }: { job: Job; onRetry?: () => void }) {
         {job.status === 'queued' ? (
           <>
             <Clock className="size-5 text-muted-foreground" />
-            <p className="text-sm font-medium">{t('job.waiting')}</p>
+            <p className="text-sm font-medium">{saved ? t('review.resume') : t('job.waiting')}</p>
             <p className="text-xs text-muted-foreground">
               {job.queue_position === 0
                 ? t('job.nextUp')
                 : job.queue_position
                   ? t('job.ahead', { n: job.queue_position })
                   : t('job.inQueue')}{' '}
-              {t('job.notCharged')}
+              {!saved && t('job.notCharged')}
             </p>
           </>
         ) : job.status === 'running' ? (
           <>
             <RotateCw className="size-5 animate-spin text-info" />
-            <p className="text-sm font-medium">{t('job.generating')}</p>
+            <p className="text-sm font-medium">
+              {repair?.state === 'running' ? t('review.running', { n: repair.index + 1 })
+                : !total ? t('job.generating') : saved >= total ? t('seq.joining')
+                : t('review.making', { n: saved + 1, total })}
+            </p>
             <p className="text-xs text-muted-foreground">{job.started_at ? <Elapsed since={job.started_at} /> : t('job.starting')}</p>
           </>
         ) : job.status === 'failed' ? (
@@ -157,6 +165,9 @@ function JobCardImpl({ job }: { job: Job }) {
     })
 
   const renders = job.sequence_plan?.length ?? (job.seconds === 60 ? 7 : 2)
+  const qualities = job.sequence_board
+    ? [...new Set(job.sequence_board.filter(row => row.kind !== 'clip').map(row => presetLabel(row.preset)))]
+    : [presetLabel(job.preset)]
   const isDone = job.status === 'done' && Boolean(job.video_url)
   const active = job.status === 'queued' || job.status === 'running'
 
@@ -179,18 +190,21 @@ function JobCardImpl({ job }: { job: Job }) {
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
           <StatusBadge status={job.status} />
+            {job.status === 'running' && job.rendering_slot && (
+              <span dir="ltr" className="rounded-full border border-info/40 px-2 py-0.5 font-medium text-info">Pod {job.rendering_slot}</span>
+            )}
           <span className="rounded-full border px-2 py-0.5">{t('time.seconds', { n: job.seconds })}</span>
-          <span className="rounded-full border px-2 py-0.5">{presetLabel(job.preset)}</span>
+          {qualities.length > 0 && <span className="rounded-full border px-2 py-0.5">{qualities.join(' + ')}</span>}
           <span className="rounded-full border px-2 py-0.5">{job.sequence_done == null ? modeLabel(job.mode) : t('seq.title')}</span>
           {byOther ? <span className="rounded-full border px-2 py-0.5">{t('clip.by', { name: byOther })}</span> : null}
         </div>
         {job.sequence_done != null && !isDone && (
           <div className="grid gap-1 text-xs text-muted-foreground" aria-live="polite">
-            <span>{job.sequence_done === renders && job.status === 'running'
-              ? t('seq.joining') : t('seq.progress', { n: job.sequence_done, total: renders })}</span>
+            <span>{t('seq.progress', { n: job.sequence_done, total: renders })}</span>
             <progress className="h-1 w-full accent-primary" max={renders} value={job.sequence_done} />
           </div>
         )}
+        {Boolean(job.sequence_done && job.sequence_frames?.length) && <TakeReview job={job} />}
         {job.ref_images.length ? (
           <div className="flex gap-1.5">
             {job.ref_images.slice(0, 4).map((key) => (
