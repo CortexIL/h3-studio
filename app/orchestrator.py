@@ -29,6 +29,7 @@ stays at one.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from pathlib import PurePosixPath
@@ -95,6 +96,13 @@ BOOT_WAIT_SECONDS = 2.0
 # stop, and the queue rows written before this matter more than a render's minutes.
 HAND_OVER_CANCEL_SECONDS = 5.0
 
+# How long a crashed pod is kept while no other card is free. RunPod gives a card
+# that was just returned to the next caller, and that is often this app: on 2026-12-25,
+# three times running, a pod rented right after a crashed one was given back crashed
+# the same way, on its first render. The first one rented while a crashed pod was
+# still held worked. So the replacement comes first, and then the crashed pod goes.
+CRASHED_HOLD_SECONDS = 10 * 60.0
+
 
 class PodSlot:
     """One rented GPU and what the loop keeps track of about it.
@@ -112,6 +120,7 @@ class PodSlot:
         self.run_id: str | None = None
         self.story: str | None = None  # Reserved through checkpoints on this live pod.
         self.retry_at: float = 0.0
+        self.crashed_at: float = 0.0
         self.last_busy: float = time.time()
         # A pod starting in the background while others keep rendering.
         self.boot: asyncio.Task | None = None
@@ -119,6 +128,12 @@ class PodSlot:
     @property
     def ready(self) -> bool:
         return self.boot is None and self.status.state == "ready"
+
+    @property
+    def crashed(self) -> bool:
+        """The pod itself says it will not work any more. It bills all the same."""
+        return (self.boot is None and bool(self.status.pod_id)
+                and self.status.detail.startswith("FAILED"))
 
     @property
     def active(self) -> bool:
@@ -441,6 +456,8 @@ class Orchestrator:
 
         if not want_work and policy == "auto":
             await self._refresh()
+            for slot in [s for s in self.slots if s.crashed]:
+                await self._close_slot(slot, slot.status.detail)
             await self._close_idle(queued=0, keep=0)
             return
 
@@ -557,7 +574,7 @@ class Orchestrator:
     def _new_slot(self) -> PodSlot:
         assert self._make_backend is not None
         taken = {s.number for s in self.slots}
-        number = next(n for n in range(1, MAX_PODS + 2) if n not in taken)
+        number = next(n for n in itertools.count(1) if n not in taken)
         slot = PodSlot(self._make_backend(), number)
         self.slots.append(slot)
         return slot
@@ -595,24 +612,30 @@ class Orchestrator:
                 self._pod_came_up(slot)
 
         now = time.time()
+        crashed = [s for s in self.slots if s.crashed] if self._make_backend else []
+        for slot in crashed:
+            slot.crashed_at = slot.crashed_at or now
+            await self._requeue_crashed(slot)
+        if crashed:
+            queued = (await jobs.counts_all())["queued"]
         ready = [s for s in self.slots if s.ready]
         booting = [s for s in self.slots if s.boot is not None]
         waiting = [s for s in self.slots
                    if not s.ready and s.boot is None and now < s.retry_at]
         idle = [s for s in self.slots
-                if not s.ready and s.boot is None and now >= s.retry_at]
+                if not s.ready and s.boot is None and now >= s.retry_at and s not in crashed]
         # A pod already on its way up is paid for: wait on it, never drop it.
         found = [s for s in idle if s.status.pod_id and s.status.state == "booting"]
         rest = sorted((s for s in idle if s not in found),
                       key=lambda s: (not s.status.pod_id, s.number))
         live = len(ready) + len(booting) + len(waiting) + len(found)
         need = await self._pods_wanted(queued, live) - live
-        if not live:
+        if not live and (queued or self._inflight or policy != "auto"):
             need = max(need, 1)
 
         starts: list[PodSlot] = found + rest[:max(0, need)]
         while len(starts) - len(found) < need and self._make_backend is not None \
-                and len(self.slots) < await self.max_pods():
+                and len(self.slots) - len(crashed) < await self.max_pods():
             starts.append(self._new_slot())
         # A pod that went away, or failed, and is not wanted any more closes its
         # session instead of billing in the background.
@@ -627,6 +650,10 @@ class Orchestrator:
         # else started, and raising the number of GPUs did nothing until it was up.
         for slot in starts:
             self._start_boot(slot)
+        searching = waiting or any(s.boot and not s.status.pod_id for s in self.slots)
+        for slot in crashed:
+            if not searching or now - slot.crashed_at >= CRASHED_HOLD_SECONDS:
+                await self._close_slot(slot, slot.status.detail)
         if ready:
             return True
         boots = [s.boot for s in self.slots if s.boot is not None]
@@ -702,6 +729,7 @@ class Orchestrator:
         cleared here: an error from a render must stay visible.
         """
         slot.retry_at = 0.0
+        slot.crashed_at = 0.0
         if self._last_error.startswith(self.STARTING_ERROR):
             self._last_error = ""
         if self._notice.startswith(self.STARTING_NOTICE):
@@ -1109,6 +1137,15 @@ class Orchestrator:
             raise LookupError(f"GPU {number} is not running")
         await self._close_slot(slot, "stopped from the admin page")
         return self._slot_view(slot)
+
+    async def _requeue_crashed(self, slot: PodSlot) -> None:
+        """Its render died with ComfyUI. It still counts as a try: the clip may be the cause."""
+        for job_id in [j for j, s in self._placed.items() if s is slot]:
+            log.warning("GPU %d: %s", slot.number, slot.status.detail)
+            self._forget(job_id)
+            job = await jobs.get_any(job_id)
+            if job and job["status"] == "running":
+                await self._fail_or_retry(job, "the GPU crashed while rendering this")
 
     async def _close_slot(self, slot: PodSlot, reason: str) -> None:
         """Stop one pod, close its session row, and requeue what it was rendering."""

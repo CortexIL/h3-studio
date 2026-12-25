@@ -9,7 +9,7 @@ import time
 import pytest
 import pytest_asyncio
 
-from app import estimate
+from app import estimate, orchestrator
 from app.backends import PodStatus
 from app.backends.runpod_pod import RunpodBackend
 from app.config import Config
@@ -617,3 +617,91 @@ async def test_stopping_a_gpu_that_is_not_running_is_refused(db, app_settings):
     o = await _orch(app_settings, factory)
     with pytest.raises(LookupError):
         await o.stop_pod(9)
+
+
+class CrashingPod(PodBackend):
+    """ComfyUI can die on it, and then the pod says so itself."""
+
+    def __init__(self, free: asyncio.Event, **kw) -> None:
+        super().__init__(poll_state="running", **kw)
+        self.free = free        # no card is free until it is set
+        self.crashed = False
+
+    async def status(self) -> PodStatus:
+        if self.up and self.crashed:
+            return PodStatus(state="error", pod_id=self.pod_id,
+                             detail="FAILED: ComfyUI crashed")
+        return await super().status()
+
+    async def ensure_ready(self, on_status=None) -> PodStatus:
+        await self.free.wait()
+        return await super().ensure_ready(on_status)
+
+
+@pytest.fixture
+def crash(app_settings, monkeypatch):
+    """One pod rendering one clip, just as its ComfyUI dies."""
+    monkeypatch.setattr(orchestrator, "BOOT_WAIT_SECONDS", 0.05)
+    return lambda: _crashed_mid_render(app_settings)
+
+
+async def _crashed_mid_render(app_settings) -> tuple[Orchestrator, list[CrashingPod], str,
+                                                     asyncio.Event]:
+    free = asyncio.Event()
+    free.set()
+    made: list[CrashingPod] = []
+
+    def factory():
+        made.append(CrashingPod(free))
+        return made[-1]
+
+    [clip] = await _queue(1)
+    o = await _orch(app_settings, factory)      # type: ignore[arg-type]
+    await _ticks(o, 2)
+    assert [j["id"] for j in made[0].submitted] == [clip]
+    free.clear()
+    made[0].crashed = True
+    return o, made, clip, free
+
+
+async def test_a_crashed_pod_goes_only_once_its_replacement_is_rented(db, crash):
+    """RunPod gives a card that was just returned to the next caller. On 2026-12-25
+    that was this app, and the same crash came back pod after pod."""
+    o, made, clip, free = await crash()
+    await _ticks(o, 3)
+    assert await _statuses([clip]) == ["queued"]       # not held up by the dead pod
+    assert len(made) == 2 and made[0].shutdowns == 0   # still ours: nobody can hand it back
+
+    free.set()
+    await _ticks(o, 3)
+    assert made[0].shutdowns == 1 and made[1].up
+    assert [j["id"] for j in made[1].submitted] == [clip]
+    assert len(o.slots) == 2 and await o.max_pods() == 1
+
+
+async def test_a_crashed_pod_is_not_kept_for_ever_when_no_card_is_free(
+        db, crash, monkeypatch):
+    monkeypatch.setattr(orchestrator, "CRASHED_HOLD_SECONDS", 0)
+    o, made, _, _ = await crash()
+    await _ticks(o, 1)
+    assert made[0].shutdowns == 1
+
+
+async def test_a_crashed_pod_nobody_needs_any_more_is_closed(db, crash):
+    """With nothing left to render no pass asks for capacity, and it would bill on."""
+    o, made, clip, _ = await crash()
+    await jobs.update(clip, status="cancelled")
+    await _ticks(o, 2)
+    assert made[0].shutdowns == 1 and len(made) == 1
+
+
+async def test_a_clip_that_crashes_every_gpu_is_not_retried_for_ever(db, crash):
+    o, made, clip, free = await crash()
+    free.set()
+    for _ in range(12):
+        for pod in made:
+            pod.crashed = bool(pod.submitted)
+        await _ticks(o, 1)
+    assert await _statuses([clip]) == ["failed"]
+    assert sum(len(b.submitted) for b in made) == 3
+    assert not any(b.up for b in made)
