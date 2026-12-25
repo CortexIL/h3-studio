@@ -60,11 +60,12 @@ test('whole-story controls update generated shots, preserve inserts and warn on 
   const draft = parseSequenceJSON(JSON.stringify(sample))
   useCompose.setState({ timing: draft.timing })
   server.use(http.get('/api/sequence/resources', () => HttpResponse.json({
-    pods: [{ slot: 1, vram_free: 1024 ** 3, vram_total: 32 * 1024 ** 3, busy: true }],
+    pods: [{ slot: 1, vram_free: 1024 ** 3, vram_total: 31.4 * 1024 ** 3, busy: true }],
   })))
   const user = userEvent.setup()
   renderWithProviders(<StorySettings longest={10} busy={false} />)
   expect(await screen.findByText(/Under 10% free/)).toBeInTheDocument()
+  expect(screen.queryByText(/under 32 GiB/)).not.toBeInTheDocument()  // what an RTX 5090 reports
   await user.click(screen.getByRole('button', { name: 'Portrait' }))
   await user.selectOptions(screen.getByLabelText('Resolution'), '720x1280')
   await user.selectOptions(screen.getByLabelText('Quality for all scenes'), 'final')

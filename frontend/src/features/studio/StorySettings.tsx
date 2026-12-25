@@ -49,7 +49,8 @@ export function StorySettings({ longest, busy }: { longest: number; busy: boolea
   const pods = info.isError ? [] : info.data?.pods ?? []
   const heavy = align(w) * align(h) > 1344 * 768
   const limited = pods.some(p => headroom(p.vram_free, p.vram_total) || headroom(p.ram_free, p.ram_total))
-  const small = pods.some(p => p.vram_total != null && p.vram_total < 32 * gib)
+  // A 32 GB card reports about 31.4 GiB, so 32 here warned about every RTX 5090.
+  const small = pods.some(p => p.vram_total != null && p.vram_total < 31 * gib)
   const choices = [
     ['wide', RectangleHorizontal, 'story.wide'], ['vertical', RectangleVertical, 'story.vertical'],
     ['square', Square, 'story.square'], ['match', Scan, 'story.match'],
