@@ -352,6 +352,14 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         'note "weights ready, handing over to the image start script"',
         'kill $STATUS_PID 2>/dev/null || true',
         'sleep 2',
+        # When ComfyUI crashes, the image's script sleeps for ever and the port refuses
+        # every call. Take the port back and say so, for the app to replace this pod
+        # now instead of after ten quiet minutes.
+        f'comfy_up() {{ (exec 3<>/dev/tcp/127.0.0.1/{COMFY_PORT}) 2>/dev/null; }}',
+        '( until comfy_up; do sleep 5; done',
+        '  while comfy_up; do sleep 5; done',
+        '  note "FAILED: ComfyUI crashed"',
+        '  exec python3 /tmp/h3_status_server.py ) &',
         'exec /start.sh',
     ]
     return ["bash", "-lc", "\n".join(lines)]

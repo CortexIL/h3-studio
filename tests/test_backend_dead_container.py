@@ -13,13 +13,18 @@ tests pin.
 """
 from __future__ import annotations
 
+import os
+import socket
+import subprocess
+import sys
 import time
 from typing import Any
 
+import httpx
 import pytest
 
 from app.backends import runpod_pod
-from app.backends.runpod_pod import RunpodBackend
+from app.backends.runpod_pod import COMFY_PORT, STATUS_FILE, RunpodBackend, _bootstrap_cmd
 from app.config import Config
 
 
@@ -184,6 +189,40 @@ async def test_a_pod_runpod_reports_in_error_is_not_left_to_boot():
     b._api = error                            # type: ignore[method-assign]
     st = await b.status()
     assert st.state == "error" and st.pod_id == "p-1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs the pod's own bash and python3")
+def test_a_pod_says_so_itself_when_comfyui_crashes(tmp_path):
+    """The image's /start.sh sleeps for ever after a crash. On 2026-12-25 that was
+    ten silent minutes per pod, with a clip still counted as rendering on it."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = str(s.getsockname()[1])
+    comfy = tmp_path / "start.sh"            # serves for a second, dies, then sleeps
+    comfy.write_text(f"timeout 1 {sys.executable} -m http.server {port} --bind 127.0.0.1\nsleep 60\n")
+    script = _bootstrap_cmd(Config())[2]
+    start = script.index("cat > /tmp/h3_status_server.py")
+    server = script[start:script.index("H3PY\n", script.index("H3PY'") + 6) + 5]
+    note = next(ln for ln in script.split("\n") if ln.startswith("note() {"))
+    script = "\n".join([server, note, script[script.index("comfy_up() {"):]])
+    for old, new in ((str(COMFY_PORT), port), (STATUS_FILE, str(tmp_path / "status")),
+                     ("/tmp/h3_status_server.py", str(tmp_path / "server.py")),
+                     ("exec /start.sh", f"exec bash {comfy}"), ("sleep 5", "sleep 0.1")):
+        assert old in script
+        script = script.replace(old, new)
+    pod = subprocess.Popen(["bash", "-c", script], start_new_session=True)
+    try:
+        said, until = None, time.time() + 15
+        while time.time() < until and said is None:
+            time.sleep(0.2)
+            try:
+                r = httpx.get(f"http://127.0.0.1:{port}/system_stats", timeout=2)
+                said = r.json().get("h3studio_bootstrap") if r.status_code == 503 else None
+            except httpx.HTTPError:
+                pass
+        assert said == "FAILED: ComfyUI crashed"
+    finally:
+        os.killpg(pod.pid, 9)
 
 
 def test_a_new_pod_has_not_spoken_yet():
