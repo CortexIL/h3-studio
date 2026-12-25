@@ -205,8 +205,10 @@ def test_a_pod_says_so_itself_when_comfyui_crashes(tmp_path):
     server = script[start:script.index("H3PY\n", script.index("H3PY'") + 6) + 5]
     note = next(ln for ln in script.split("\n") if ln.startswith("note() {"))
     script = "\n".join([server, note, script[script.index("comfy_up() {"):]])
-    for old, new in ((str(COMFY_PORT), port), (STATUS_FILE, str(tmp_path / "status")),
+    # The server's path starts with the status file's, so it has to go first.
+    for old, new in ((str(COMFY_PORT), port),
                      ("/tmp/h3_status_server.py", str(tmp_path / "server.py")),
+                     (STATUS_FILE, str(tmp_path / "status")),
                      ("exec /start.sh", f"exec bash {comfy}"), ("sleep 5", "sleep 0.1")):
         assert old in script
         script = script.replace(old, new)
