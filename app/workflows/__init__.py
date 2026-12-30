@@ -704,13 +704,18 @@ def build_workflow(job: dict[str, Any], cfg: Any,
             raise WorkflowError(
                 f"this GPU has no {ADDON_NODES.get(addon, addon)} node, so the "
                 f"{addon} add-on cannot run here - the pod's start-up log says why")
+        if addon == "sol":
+            if mode not in ("i2v", "t2v"):
+                raise WorkflowError("Sharp+ supports text or a single start image")
+            if not _apply_sol(graph):
+                raise WorkflowError("Sharp+ could not attach BlockSparseAttention")
         if addon == "vdn":
             if mode == "r2v":
                 raise WorkflowError("VDN is not made for the References model")
             _apply_vdn(graph)
 
     # Last in the chain: attention is patched on whatever model the sampler reads.
-    if "sage" in features:
+    if "sage" in features and addon != "sol":
         _apply_sage(graph)
 
     return graph
@@ -740,7 +745,25 @@ def _apply_sampling(graph: dict[str, Any], preset: Any) -> None:
 VDN_NODE_ID = "h3_vdn"
 # The class each add-on needs on the pod; the pod reports a feature once
 # ComfyUI lists the class.
-ADDON_NODES = {"vdn": "ApplyVDNH3", "regen": "OpenH3RegenLora"}
+ADDON_NODES = {"vdn": "ApplyVDNH3", "regen": "OpenH3RegenLora",
+               "sol": "BlockSparseAttention"}
+
+
+def _apply_sol(graph: dict[str, Any]) -> bool:
+    """ComfyUI 0.35 DynamicCombo uses selection.tau. Keep audio rows dense.
+
+    Leave the opening, boundary layers and short sequences dense. Sol is
+    approximate even with the original LoRA and audio decoder unchanged.
+    """
+    return _splice_model_patch(graph, "h3_sol", {
+        "class_type": ADDON_NODES["sol"],
+        "_meta": {"title": "Sharp+ · Sol attention"},
+        "inputs": {"selection": "sol-attn", "selection.tau": 1.0,
+                   "start_percent": 0.2, "end_percent": 1.0,
+                   "dense_blocks": "0, 1, 47-49", "min_tokens": 12288,
+                   "extra_tokens": 256, "sink_conditioning": "exact_kv_and_rows",
+                   "verbose": True},
+    })
 
 
 def _splice_model_patch(graph: dict[str, Any], nid: str, node: dict[str, Any]) -> bool:

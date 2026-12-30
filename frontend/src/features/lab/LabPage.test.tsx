@@ -42,6 +42,7 @@ test('a comparison sends the words and only the versions picked', async () => {
   renderWithProviders(<LabPage />)
   const make = await screen.findByRole('button', { name: 'Make 4 clips' })
   expect(make).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Sharp+', pressed: false })).toBeInTheDocument()
   await user.type(screen.getByLabelText('What should happen'), 'a fox in snow')
   await user.click(screen.getByRole('button', { name: 'Sharp', pressed: true }))
   await user.click(screen.getByRole('button', { name: 'Make 3 clips' }))
@@ -49,6 +50,32 @@ test('a comparison sends the words and only the versions picked', async () => {
   expect(posted[0]).toEqual({
     prompt: 'a fox in snow', image: null, seconds: 5, versions: ['balanced', 'lab_vdn', 'lab_pika'], keep_audio: true,
   })
+})
+
+test('the Sharp comparison sets 13 seconds with sound and waits for explicit submission', async () => {
+  const user = userEvent.setup()
+  renderWithProviders(<LabPage />)
+  await user.type(await screen.findByLabelText('What should happen'), 'a fox in snow')
+  await user.click(screen.getByRole('switch', { name: 'Keep the sound' }))
+  await user.click(screen.getByRole('button', { name: 'Select Sharp and Sharp+' }))
+  expect(screen.getByRole('button', { name: 'Sharp+', pressed: true })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Sharp', pressed: true })).toBeInTheDocument()
+  expect(screen.getByRole('switch', { name: 'Keep the sound' })).toBeChecked()
+  expect(posted).toHaveLength(0)
+  await user.click(screen.getByRole('button', { name: 'Make 2 clips' }))
+  await waitFor(() => expect(posted).toEqual([{
+    prompt: 'a fox in snow', image: null, seconds: 13, versions: ['sharp', 'sharp_plus'], keep_audio: true,
+  }]))
+})
+
+test('each completed version reports elapsed time without counting its queue wait', async () => {
+  server.use(http.get('/api/lab/jobs', () => HttpResponse.json({ jobs: [
+    { ...lab('done', 'Lab abcd · Sharp', 1), started_at: 500, finished_at: 657 },
+    { ...lab('done', 'Lab abcd · Sharp+', 2), started_at: 700, finished_at: 791 },
+  ] })))
+  renderWithProviders(<LabPage />)
+  expect(await screen.findByText('Start to finish · 2m 37s')).toBeInTheDocument()
+  expect(screen.getByText('Start to finish · 1m 31s')).toBeInTheDocument()
 })
 
 test('someone whose Developer switch went off sees why, not the tools', async () => {

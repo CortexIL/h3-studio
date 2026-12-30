@@ -15,7 +15,7 @@ from app.workflows import (REGEN_PRESET, VDN_NODE_ID, SAGE_NODE_ID, WorkflowErro
 from tests.conftest import sign_in
 from tests.test_upscale import _finished, needs_ffmpeg
 
-LAB_PRESETS = ("lab_vdn", "lab_pika", "lab_regen1080")
+LAB_PRESETS = ("lab_vdn", "lab_pika", "lab_regen1080", "sharp_plus")
 
 
 def _by_class(graph, cls):
@@ -33,6 +33,9 @@ async def test_an_ordinary_account_is_not_a_developer_and_cannot_use_the_lab(cli
     await sign_in(client)
     me = (await client.get("/api/me")).json()
     assert me["is_developer"] is False
+    config = (await client.get("/api/status")).json()["config"]
+    assert "sharp_plus" not in config["presets"]
+    assert "sharp_plus" not in config["estimate"]["minutes_per_10s"]
     assert (await client.get("/api/lab/jobs")).status_code == 403
     r = await client.post("/api/lab/compare", json={"prompt": "p"})
     assert r.status_code == 403
@@ -133,6 +136,48 @@ def test_lab_presets_stay_out_of_every_picker():
     presets = Config().generation.presets
     for name in LAB_PRESETS:
         assert presets[name].lab and presets[name].hidden, name
+
+
+async def test_sharp_pair_shares_one_seed_and_job_settings(client, db):
+    await sign_in(client, role="admin")
+    opts = {"prompt": "a clockwork bird", "seconds": 13, "keep_audio": True,
+            "versions": ["sharp_plus", "sharp", "sharp_plus"]}
+    r = await client.post("/api/lab/compare", json=opts)
+    assert r.status_code == 200
+    pair = [await jobs.get_any(i) for i in r.json()["created"]]
+    assert [j["preset"] for j in pair] == ["sharp", "sharp_plus"]
+    for j in pair:
+        assert j["seed"] == r.json()["seed"]
+        assert j["prompt"] == opts["prompt"] and j["seconds"] == 13 and j["keep_audio"]
+
+
+def test_sharp_plus_is_opt_in_only():
+    from app.routes.lab import Compare
+    assert Compare(prompt="sky").versions == ["balanced", "sharp", "lab_vdn", "lab_pika"]
+    assert not Config().generation.allows("sharp_plus", developer=False)
+    with pytest.raises(WorkflowError, match="BlockSparseAttention"):
+        build_workflow(_job("sharp_plus"), Config(), features={"sage"})
+
+
+@pytest.mark.parametrize("mode", ["i2v", "t2v"])
+def test_sharp_plus_only_changes_attention(mode):
+    cfg = Config()
+    job = _job("sharp", mode, seconds=13, keep_audio=True, seed=303,
+               ref_images=["example.png"] if mode == "i2v" else [])
+    base = build_workflow(job, cfg, features={"sol"})
+    plus = build_workflow({**job, "preset": "sharp_plus"}, cfg, features={"sol", "sage"})
+    validate_graph(plus)
+    assert SAGE_NODE_ID not in plus
+    assert _by_class(base, "BasicScheduler")[0]["inputs"]["steps"] == 6
+    assert _by_class(plus, "VAEDecodeAudio")
+    sol = plus.pop("h3_sol")["inputs"]
+    assert sol["selection"] == "sol-attn" and sol["selection.tau"] == 1.0
+    assert sol["sink_conditioning"] == "exact_kv_and_rows"
+    assert _by_class(plus, "BasicGuider")[0]["inputs"]["model"] == ["h3_sol", 0]
+    for n in plus.values():
+        if n["inputs"].get("model") == ["h3_sol", 0]:
+            n["inputs"]["model"] = sol["model"]
+    assert plus == base
 
 
 def test_vdn_patches_the_model_and_sage_reads_from_it():
