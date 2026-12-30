@@ -32,6 +32,7 @@ router = APIRouter(prefix="/api/lab")
 VERSIONS = {
     "balanced": "Balanced (today)",
     "sharp": "Sharp",
+    "sharp_plus": "Sharp+",
     "lab_vdn": "VDN",
     "lab_pika": "Pika Flex",
 }
@@ -45,7 +46,8 @@ class Compare(BaseModel):
     prompt: str
     image: str | None = None
     seconds: int = 5
-    versions: list[str] = list(VERSIONS)
+    # Adding a new experiment must not increase the cost of an existing request.
+    versions: list[str] = ["balanced", "sharp", "lab_vdn", "lab_pika"]
     keep_audio: bool = True
 
 

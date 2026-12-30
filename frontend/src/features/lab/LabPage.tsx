@@ -25,6 +25,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { errorMessage } from '@/lib/errors'
+import { fmtDuration } from '@/lib/format'
 import { useDocumentTitle } from '@/lib/hooks'
 import { useT, type Key } from '@/i18n'
 
@@ -32,10 +33,13 @@ import { useT, type Key } from '@/i18n'
 const VERSIONS: { id: string; name: Key; what: Key }[] = [
   { id: 'balanced', name: 'lab.v.balanced', what: 'lab.v.balancedWhat' },
   { id: 'sharp', name: 'lab.v.sharp', what: 'lab.v.sharpWhat' },
+  { id: 'sharp_plus', name: 'lab.v.sharpPlus', what: 'lab.v.sharpPlusWhat' },
   { id: 'lab_vdn', name: 'lab.v.vdn', what: 'lab.v.vdnWhat' },
   { id: 'lab_pika', name: 'lab.v.pika', what: 'lab.v.pikaWhat' },
 ]
-const LENGTHS = [5, 10, 15]
+// New experiments must not add a paid clip to an existing comparison by default.
+const DEFAULT_VERSIONS = ['balanced', 'sharp', 'lab_vdn', 'lab_pika']
+const LENGTHS = [5, 10, 13, 15]
 
 /** "Lab 3f9c · VDN" -> ["3f9c", "VDN"]. */
 function splitLabel(label: string | null): [string, string] {
@@ -64,7 +68,7 @@ function ComparePanel() {
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [seconds, setSeconds] = useState(5)
-  const [versions, setVersions] = useState<string[]>(VERSIONS.map((v) => v.id))
+  const [versions, setVersions] = useState<string[]>(DEFAULT_VERSIONS)
   const [sound, setSound] = useState(true)
 
   const pick = (file: File | undefined) => {
@@ -113,6 +117,21 @@ function ComparePanel() {
         <Group label={t('lab.words')}>
           <Textarea aria-label={t('lab.words')} value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} placeholder={t('lab.wordsPlaceholder')} />
         </Group>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setVersions(['sharp', 'sharp_plus'])
+              setSeconds(13)
+              setSound(true)
+            }}
+          >
+            {t('lab.sharpPair')}
+          </Button>
+          <span className="text-xs text-muted-foreground">{t('lab.sharpPairHint')}</span>
+        </div>
         <Group label={t('lab.length')}>
           <ToggleGroup type="single" variant="outline" value={String(seconds)} onValueChange={(v) => v && setSeconds(Number(v))}>
             {LENGTHS.map((s) => (
@@ -123,17 +142,17 @@ function ComparePanel() {
           </ToggleGroup>
         </Group>
         <Group label={t('lab.versions')} hint={t('lab.versionsHint')}>
-          <ToggleGroup type="multiple" variant="outline" value={versions} onValueChange={setVersions} className="flex-wrap justify-start">
+          <ToggleGroup type="multiple" variant="outline" value={versions} onValueChange={setVersions} spacing={1} className="flex-wrap justify-start">
             {VERSIONS.map((v) => (
               <ToggleGroupItem key={v.id} value={v.id} title={t(v.what)}>
-                {t(v.name)}
+                <bdi>{t(v.name)}</bdi>
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
           <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
             {VERSIONS.filter((v) => versions.includes(v.id)).map((v) => (
               <li key={v.id}>
-                <span className="font-medium text-foreground">{t(v.name)}:</span> {t(v.what)}
+                <bdi className="font-medium text-foreground">{t(v.name)}</bdi> · {t(v.what)}
               </li>
             ))}
           </ul>
@@ -198,7 +217,7 @@ function ResultTile({ job, name }: { job: Job; name: string }) {
   return (
     <figure className="grid content-start gap-1.5">
       <figcaption className="flex items-center justify-between gap-2 text-sm font-medium">
-        <span className="truncate">{name}</span>
+        <span className="truncate" dir="auto">{name}</span>
         <StatusBadge status={job.status} />
       </figcaption>
       {job.status === 'done' && job.video_url ? (
@@ -208,6 +227,11 @@ function ResultTile({ job, name }: { job: Job; name: string }) {
           {job.status === 'failed' ? (job.error ?? t('lab.failed')) : job.status === 'running' ? t('lab.making') : t('lab.waiting')}
         </div>
       )}
+      {job.status === 'done' && job.started_at != null && job.finished_at != null && job.finished_at >= job.started_at ? (
+        <p className="text-xs tabular-nums text-muted-foreground">
+          {t('lab.elapsed', { time: fmtDuration(job.finished_at - job.started_at) })}
+        </p>
+      ) : null}
     </figure>
   )
 }
@@ -240,7 +264,7 @@ function Results() {
               <span className="line-clamp-1 font-normal text-muted-foreground">{(jobs[0]?.prompt ?? '').replace(/^(1080p redraw|Upscale ×2) · /, '')}</span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <CardContent className={jobs.length > 2 ? 'grid gap-4 sm:grid-cols-2 xl:grid-cols-4' : 'grid gap-4 sm:grid-cols-2'}>
             {jobs.map((job) => (
               <ResultTile key={job.id} job={job} name={splitLabel(job.label)[1]} />
             ))}
