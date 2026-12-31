@@ -29,7 +29,11 @@ SPEC = {"components": {"schemas": {
                             "minCudaVersion": {"type": "string"},
                             "minRamPerGpu": {"type": "integer"},
                         }},
-    "Mounts": {"type": "object", "properties": {"network": {"type": "array"}}},
+    "GlobalMount": {"type": "object", "properties": {
+        "volumeId": {"type": "string"}, "path": {"type": "string"}}},
+    "Mounts": {"type": "object", "properties": {
+        "network": {"type": "array"},
+        "global": {"type": "array", "items": {"$ref": _REF + "GlobalMount"}}}},
     "CreatePodRequest": {"unevaluatedProperties": False, "allOf": [
         {"$ref": _REF + "ContainerConfig"},
         {"type": "object", "required": ["name"], "properties": {
@@ -47,6 +51,7 @@ CREATE = SPEC["components"]["schemas"]["CreatePodRequest"]
 async def test_the_pod_body_passes_the_v2_schema():
     cfg = Config()
     cfg.runpod.network_volume_id = "vol-1"
+    cfg.runpod.global_volume_id = "gsb_demo"
     cfg.runpod.data_center_ids = ["EU-RO-1"]
     backend = RunpodBackend(cfg)
     try:
@@ -64,3 +69,10 @@ def test_every_field_v2_would_refuse_is_named():
     assert "cloud: 'ALL'" in bad                 # an enum behind allOf + $ref
     assert "gpu.count: sending str" in bad       # a type inside the nested object
     assert "'gpu.minRAMPerGPU'" in bad           # v1's name, one level down
+
+
+def test_bad_global_mount_is_reported_before_renting():
+    body = {"mounts": {"global": [{"volumeId": 12, "mountPath": "/h3-global"}]}}
+    bad = "\n".join(_check_fields(SPEC, CREATE, body))
+    assert "mounts.global[0].volumeId" in bad
+    assert "mounts.global[0].mountPath" in bad

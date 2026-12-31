@@ -225,6 +225,8 @@ class RunpodCfg(BaseModel):
     # the image, temporary files and outputs. Keep the full disk allocation.
     container_disk_gb: int = 180
     network_volume_id: str = ""
+    global_volume_id: str = ""
+    global_volume_seed: bool = False
     data_center_ids: list[str] = Field(default_factory=list)
     # A HuggingFace read token for the weight download. Without one the pod
     # downloads anonymously and HF says so in the log: "You are sending
@@ -433,6 +435,8 @@ class Config(BaseModel):
     def from_settings(cls, s: Any) -> "Config":
         cfg = cls()
         cfg.runpod.api_key = s.runpod_api_key
+        cfg.runpod.global_volume_id = s.runpod_global_volume_id
+        cfg.runpod.global_volume_seed = s.runpod_global_volume_seed
         cfg.pod.policy = s.pod_policy
         cfg.budget.session_limit_usd = s.budget_session_limit_usd
         cfg.mock = s.mock
