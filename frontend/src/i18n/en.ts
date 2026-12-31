@@ -1093,7 +1093,7 @@ export const en = {
   'lab.sharpPair': 'Select Sharp and Sharp+',
   'lab.sharpPairHint': '13 s each · sound on · same seed',
   'lab.v.sharpPlus': 'Sharp+',
-  'lab.v.sharpPlusWhat': 'Experimental attention acceleration with the same six steps as Sharp. Compare motion and audio sync.',
+  'lab.v.sharpPlusWhat': 'Experimental acceleration with lower memory use. Same six steps as Sharp. Requires a pod started after the update.',
   'lab.elapsed': 'Start to finish · {time}',
   'lab.v.vdn': 'VDN',
   'lab.v.vdnWhat': 'a faster way to make each step of the clip. Should look about like Balanced, in less time.',

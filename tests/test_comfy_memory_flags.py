@@ -27,6 +27,8 @@ def test_comfyui_moves_weights_off_the_card_as_sampling_needs_memory():
     7-second clip with a start frame asked for 2.95 GiB with 2.57 GiB free."""
     args = _comfy_args()
     assert "--disable-dynamic-vram" not in args
+    assert "--disable-comfy-compiler" not in args
+    assert "--disable-cuda-graphs" not in args
     assert float(args[args.index("--vram-headroom") + 1]) == 8
 
 

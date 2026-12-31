@@ -157,25 +157,35 @@ def test_sharp_plus_is_opt_in_only():
     assert not Config().generation.allows("sharp_plus", developer=False)
     with pytest.raises(WorkflowError, match="BlockSparseAttention"):
         build_workflow(_job("sharp_plus"), Config(), features={"sage"})
+    with pytest.raises(WorkflowError, match="memory patch"):
+        build_workflow(_job("sharp_plus"), Config(), features={"sol"})
 
 
 @pytest.mark.parametrize("mode", ["i2v", "t2v"])
-def test_sharp_plus_only_changes_attention(mode):
+@pytest.mark.parametrize("keep_audio", [True, False])
+def test_sharp_plus_only_changes_attention_and_sampling_memory(mode, keep_audio):
     cfg = Config()
-    job = _job("sharp", mode, seconds=13, keep_audio=True, seed=303,
+    job = _job("sharp", mode, seconds=13, keep_audio=keep_audio, seed=303,
                ref_images=["example.png"] if mode == "i2v" else [])
     base = build_workflow(job, cfg, features={"sol"})
-    plus = build_workflow({**job, "preset": "sharp_plus"}, cfg, features={"sol", "sage"})
-    validate_graph(plus)
+    assert base == build_workflow(job, cfg, features={"sol", "sol_memory"})
+    assert build_workflow(job, cfg, features={"sol", "sage"}) == build_workflow(
+        job, cfg, features={"sol", "sol_memory", "sage"})
+    plus = build_workflow({**job, "preset": "sharp_plus"}, cfg, features={"sol", "sol_memory", "sage"})
+    assert not validate_graph(plus)
     assert SAGE_NODE_ID not in plus
     assert _by_class(base, "BasicScheduler")[0]["inputs"]["steps"] == 6
-    assert _by_class(plus, "VAEDecodeAudio")
+    if keep_audio:
+        assert _by_class(plus, "VAEDecodeAudio")
+    memory = plus.pop("h3_sol_memory")
+    assert memory["class_type"] == "H3SharpPlusMemory"
+    assert memory["inputs"] == {"model": ["h3_sol", 0]}
     sol = plus.pop("h3_sol")["inputs"]
     assert sol["selection"] == "sol-attn" and sol["selection.tau"] == 1.0
     assert sol["sink_conditioning"] == "exact_kv_and_rows"
-    assert _by_class(plus, "BasicGuider")[0]["inputs"]["model"] == ["h3_sol", 0]
+    assert _by_class(plus, "BasicGuider")[0]["inputs"]["model"] == ["h3_sol_memory", 0]
     for n in plus.values():
-        if n["inputs"].get("model") == ["h3_sol", 0]:
+        if n["inputs"].get("model") == ["h3_sol_memory", 0]:
             n["inputs"]["model"] = sol["model"]
     assert plus == base
 
