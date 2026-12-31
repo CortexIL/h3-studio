@@ -75,32 +75,22 @@ FALLBACK_RATES = {
 DISK_USD_PER_GB_HOUR = 0.10 / 730
 
 
-# Host CUDA versions, newest first: REST v1's enum, which v2 no longer has (it
-# matches any `major.minor` exactly). A host is acceptable only if its driver
-# supports at least the CUDA version the image's PyTorch was built against.
-CUDA_VERSIONS = ["13.0", "12.9", "12.8", "12.7", "12.6", "12.5",
-                 "12.4", "12.3", "12.2", "12.1", "12.0", "11.8"]
-
-
-def _blackwell(gpu: str) -> bool:
-    return "5090" in gpu or "Blackwell" in gpu
-
-
-def allowed_cuda_for(image: str) -> list[str]:
-    """Which host CUDA versions can run this image.
+def min_cuda_for(image: str) -> str:
+    """The oldest host CUDA version that can run this image: the one its PyTorch was
+    built against. "" when the tag does not say.
 
     Left unset, RunPod will happily place the pod on a machine whose driver is too
     old for the image's torch build - which is exactly what happened: a cu130 image
     landed on a driver supporting only 12.4, and ComfyUI died on import with
     "The NVIDIA driver on your system is too old". Nothing in the pod request said
     otherwise, so RunPod was not at fault.
+
+    A floor and not a list, because a list matches exactly: on 2026-11-07 every free
+    5090 and RTX PRO 6000 ran CUDA 13.2, the list stopped at 13.0, and no pod could
+    start.
     """
-    match = re.search(r"cuda(\d+)\.(\d+)", image)
-    if not match:
-        return []                      # unknown image naming: do not over-constrain
-    needed = (int(match.group(1)), int(match.group(2)))
-    return [v for v in CUDA_VERSIONS
-            if tuple(int(p) for p in v.split(".")) >= needed]
+    match = re.search(r"cuda(\d+\.\d+)", image)
+    return match.group(1) if match else ""
 
 
 # Headroom above the models themselves: ComfyUI, torch, the CUDA context and the
@@ -118,9 +108,10 @@ RAM_HEADROOM_GB = 16
 # short. After that no clip of 6 seconds or more rendered on a 5090, with the
 # native allocator (11-27) or 6 GB more reserve (12-09) either: on 12-09 a
 # 7-second clip asked for 2.95 GiB with 2.57 GiB free.
-# So this is the November setting again. A clip over 10 seconds needs the PRO
-# 6000's 96 GB. Every flag here has to exist in the image's ComfyUI (v0.35.0): an
-# unknown flag stops ComfyUI from starting at all.
+# So this is the November setting again. All of the above ran without
+# comfy-kitchen's CUDA kernels, on the cuda12.8 image (see RunpodCfg.image). Every
+# flag here has to exist in the image's ComfyUI (v0.35.0): an unknown flag stops
+# ComfyUI from starting at all.
 COMFY_MEMORY_FLAGS = "--vram-headroom 8"
 
 
@@ -770,16 +761,11 @@ class RunpodBackend:
             "count": 1,
             "minRamPerGpu": rp.min_ram_gb or min_ram_for(self.cfg),
         }
-        cuda = rp.allowed_cuda_versions or allowed_cuda_for(rp.image)
-        # A Blackwell card needs driver 570+, so every host with one already has
-        # CUDA 12.8 or newer. For an image that needs no more, the list would only
-        # shut out hosts newer than it can name: on 2026-11-07 every free 5090 and
-        # RTX PRO 6000 ran CUDA 13.2, past the 13.0 that RunPod's v1 schema stops at,
-        # and no pod could start.
-        if "12.8" in cuda and not rp.allowed_cuda_versions and _blackwell(gpu):
-            cuda = []
-        if cuda:
-            card["allowedCudaVersions"] = cuda
+        # v2 refuses the two together with a 400.
+        if rp.allowed_cuda_versions:
+            card["allowedCudaVersions"] = rp.allowed_cuda_versions
+        elif floor := min_cuda_for(rp.image):
+            card["minCudaVersion"] = floor
         body: dict[str, Any] = {
             # Unique per attempt, not just per second: `_claim_stray` finds a pod a
             # failed create left behind by matching this name exactly, and two

@@ -26,6 +26,7 @@ SPEC = {"components": {"schemas": {
                             "id": {"type": "string"},
                             "count": {"type": "integer", "default": 1},
                             "allowedCudaVersions": {"type": "array", "items": {"type": "string"}},
+                            "minCudaVersion": {"type": "string"},
                             "minRamPerGpu": {"type": "integer"},
                         }},
     "Mounts": {"type": "object", "properties": {"network": {"type": "array"}}},

@@ -274,10 +274,11 @@ async def check_image(cfg: config_mod.Config) -> None:
         return
     if r.status_code == 200:
         line(OK, f"container image exists: {ref}")
-        from .backends.runpod_pod import allowed_cuda_for
-        allowed = cfg.runpod.allowed_cuda_versions or allowed_cuda_for(ref)
+        from .backends.runpod_pod import min_cuda_for
+        floor = min_cuda_for(ref)
+        allowed = ", ".join(cfg.runpod.allowed_cuda_versions) or floor and f"{floor} or newer"
         if allowed:
-            line(OK, f"will only accept hosts with CUDA {', '.join(allowed)} "
+            line(OK, f"will only accept hosts with CUDA {allowed} "
                      f"(an unset constraint once put this on a 12.4 driver, where "
                      f"ComfyUI died on import)")
         else:

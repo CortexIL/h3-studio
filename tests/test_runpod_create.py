@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.backends.runpod_pod import RunpodBackend, RunpodError
+from app.backends.runpod_pod import RunpodBackend, RunpodError, min_cuda_for
 from app.config import Config
 
 
@@ -173,14 +173,25 @@ async def test_the_fallback_can_be_switched_off():
     assert {a[1] for a in attempts} == {cfg.runpod.cloud_type}
 
 
-def test_blackwell_cards_take_hosts_on_any_newer_cuda():
-    """On 2026-11-07 every free 5090 and PRO 6000 ran CUDA 13.2, which the list
-    cannot name, so asking for 12.8-13.0 found no host at all."""
-    backend, _ = _backend()
-    for gpu in ("NVIDIA GeForce RTX 5090", "NVIDIA RTX PRO 6000 Blackwell Server Edition"):
-        assert "allowedCudaVersions" not in backend.build_create_body(gpu)["gpu"]
-    # An older card can still sit on a driver too old for the image.
-    assert "12.8" in backend.build_create_body("NVIDIA H100 PCIe")["gpu"]["allowedCudaVersions"]
+def test_a_pod_takes_any_host_new_enough_for_the_image():
+    """A floor, not a list: a list matches exactly, and on 2026-11-07 every free
+    5090 and PRO 6000 ran CUDA 13.2, which the list did not name."""
+    backend, cfg = _backend()
+    for gpu in CARDS:
+        card = backend.build_create_body(gpu)["gpu"]
+        assert card["minCudaVersion"] == min_cuda_for(cfg.runpod.image) == "13.0"
+        assert "allowedCudaVersions" not in card
+    # v2 answers 400 when it gets both.
+    cfg.runpod.allowed_cuda_versions = ["13.2"]
+    card = backend.build_create_body(CARDS[0])["gpu"]
+    assert card["allowedCudaVersions"] == ["13.2"] and "minCudaVersion" not in card
+
+
+def test_the_image_keeps_the_kernels_that_fit_a_long_clip():
+    """ComfyUI turns comfy-kitchen's CUDA kernels off when torch is built for less
+    than CUDA 13. Sharp+ then runs dense, and its INT8 layers need about 47 GiB for
+    25 seconds: every 18-25 second clip failed on a 5090 on 2026-12-31."""
+    assert float(min_cuda_for(Config().runpod.image)) >= 13
 
 
 def test_the_create_body_speaks_v2():
