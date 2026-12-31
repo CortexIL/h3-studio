@@ -710,7 +710,8 @@ def build_workflow(job: dict[str, Any], cfg: Any,
                 raise WorkflowError("Sharp+ supports text or a single start image")
             if "sol_memory" not in features:
                 raise WorkflowError(
-                    "Sharp+ needs the H3 memory patch. Use a new pod after current jobs finish.")
+                    "Sharp+ needs the H3 memory patch (H3SharpPlusMemory). "
+                    "ComfyUI did not load it on this pod. Regular Sharp does not require it.")
             if not _apply_sol(graph):
                 raise WorkflowError("Sharp+ could not attach sparse attention and its memory patch")
         if addon == "vdn":

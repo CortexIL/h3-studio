@@ -7,9 +7,77 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.backends.runpod_pod import _bootstrap_cmd
+from app.backends.runpod_pod import RunpodBackend, _bootstrap_cmd
 from app.config import Config
-from app.workflows import ADDON_NODES
+from app.workflows import ADDON_NODES, WorkflowError, build_workflow
+
+
+def test_memory_node_has_a_registered_directory_even_on_an_empty_image():
+    script = _bootstrap_cmd(Config())[-1]
+    assert "find /workspace" not in script
+    directory = script.split("H3_NODES=", 1)[1].splitlines()[0]
+    assert f"    custom_nodes: {directory}\n" in script
+    assert script.index('cat > "$H3_NODES/h3_sharp_memory.py"') < script.index("$DL download")
+    assert 'die "could not install H3 memory patch"' in script
+    assert "loaded h3_sharp_memory.py (H3SharpPlusMemory)" in script
+
+
+class _Registry:
+    def __init__(self):
+        self.memory = False
+        self.unreachable = False
+        self.prompts = []
+        self.registry_reads = 0
+
+    async def object_info(self, node=None):
+        if node == ADDON_NODES["sol_memory"]:
+            raise OSError("temporary proxy failure")
+        if node is None:
+            self.registry_reads += 1
+            if self.unreachable:
+                raise OSError("proxy unavailable")
+        nodes = {ADDON_NODES["sol"]: {}}
+        if self.memory:
+            nodes[ADDON_NODES["sol_memory"]] = {}
+        return nodes
+
+    async def model_options(self):
+        return {}
+
+    async def queue_prompt(self, graph):
+        self.prompts.append(graph)
+        return "accepted"
+
+
+@pytest.mark.parametrize("seconds", [10, 25])
+async def test_failed_memory_probe_is_rechecked_without_downgrading_or_changing_audio(seconds):
+    b = RunpodBackend(Config())
+    client = b._comfy = _Registry()
+    job = dict(mode="t2v", prompt="A clock", sound="tick", keep_audio=True, seconds=seconds,
+               preset="sharp_plus", seed=41)
+    with pytest.raises(WorkflowError, match="H3SharpPlusMemory"):
+        await b.submit(job)
+    assert not client.prompts
+    client.memory = True
+    assert await b.submit(job) == "accepted"
+    assert await b.submit(job) == "accepted"
+    assert client.registry_reads == 2
+    expected = build_workflow(job, b.cfg, features={"sol", "sol_memory"})
+    assert client.prompts == [expected, expected]
+    await b._http.aclose()
+
+
+async def test_unreachable_registry_is_distinct_from_missing_node_and_sharp_is_unaffected():
+    b = RunpodBackend(Config())
+    client = b._comfy = _Registry()
+    client.unreachable = True
+    job = dict(mode="t2v", prompt="A clock", sound="tick", seconds=10, preset="sharp", seed=3)
+    await b.submit(job)
+    assert not client.registry_reads
+    with pytest.raises(RuntimeError, match="Could not verify"):
+        await b.submit(dict(job, preset="sharp_plus"))
+    assert client.prompts == [build_workflow(job, b.cfg)]
+    await b._http.aclose()
 
 
 @pytest.fixture

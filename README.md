@@ -60,9 +60,21 @@ the only text the model reads. A job that names a track the archive does not car
 queued, because a clip rendered without the audio it was written for costs the
 same rented minutes as a right one. `width` and `height` set a batch's canvas
 the way the composer's size does (`"width": 768, "height": 1344` for 9:16), and
-a size the composer would refuse refuses the whole batch. A queued clip shows how many are ahead of it in the shared
-queue, because the first render of a session waits through a five-minute GPU
-boot. *Use again* copies any clip's settings back into the form.
+a size the composer would refuse refuses the whole batch. A queued clip shows how
+many are ahead of it in the shared queue. *Use again* copies any clip's settings
+back into the form.
+
+**Starting a GPU.** A fresh pod fetches seven core files (about 59 GB), including
+the audio model. References, effects, upscalers and Lab models download on the
+first clip that needs them on each pod. The queue waits for all requested files
+before it submits the render. A different pod may need its own copy. Timing
+depends on the connection and the image setup.
+
+Sharp+ uses the H3 memory node. H3 registers its own node directory before
+ComfyUI starts, even on first boot. A failed lookup triggers a check against
+the full node list. If the patch is missing, Sharp+ reports the missing node
+and regular Sharp remains available. To check installation on a new pod, look
+for `loaded h3_sharp_memory.py (H3SharpPlusMemory)` in the container log.
 
 **Archive.** Every clip you have finished, newest first. Search your prompts and clip names,
 filter by quality and mode, and open any clip to watch it, copy its prompt,

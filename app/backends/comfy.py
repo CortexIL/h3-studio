@@ -93,11 +93,13 @@ class ComfyClient:
         sub = payload.get("subfolder") or ""
         return f"{sub}/{got}" if sub else got
 
+    def invalidate_models(self) -> None:
+        self._models = None
+
     async def model_options(self) -> dict[str, list[str]]:
         """Every model filename ComfyUI will accept, keyed by loader input name.
 
-        Cached: the answer only changes when the pod restarts, and this is consulted
-        on every submit.
+        Cached until another group of model files has been installed on this pod.
         """
         if self._models is not None:
             return self._models

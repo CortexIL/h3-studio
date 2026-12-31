@@ -16,7 +16,7 @@ from .. import controls, sequence
 from .. import storage as storage_mod
 from ..auth import current_user, is_developer
 from ..sinks import tail_clip_bytes, video_frame_count
-from ..estimate import estimate_batch
+from ..estimate import estimate_batch, extra_download_gb
 from .. import effects as effects_mod
 from ..modes import OFFERED as MODES
 from ..modes import NO_AUDIO_GUIDE, REF_COUNTS, REF_ERRORS, without_picture
@@ -840,7 +840,8 @@ async def estimate(body: NewJobs, request: Request) -> dict[str, Any]:
             # Weight each take by its actual step count. Imported footage adds no GPU time.
             equivalent = sum(s["length"] * (body.steps or cfg.generation.preset(s["preset"]).steps)
                              for s in rendered) / preset.steps
-            quote = estimate_batch(gpu, 1, preset, equivalent, cfg, max_pods=1)
+            extra = extra_download_gb(cfg, body.preset, False, body.effects) if rendered else 0
+            quote = estimate_batch(gpu, 1, preset, equivalent, cfg, max_pods=1, extra_gb=extra)
             if not rendered:
                 for field in ("cost_usd", "cost_per_clip_usd", "render_minutes", "startup_minutes",
                               "minutes_per_clip", "total_minutes", "pods"):
@@ -856,13 +857,15 @@ async def estimate(body: NewJobs, request: Request) -> dict[str, Any]:
         # estimate_batch scales linearly in seconds. Charge boot only once and
         # account for the extra steps of the reference model on later takes.
         equivalent = plan[0] + sum(plan[1:]) * rest.steps / opening.steps
+        extra = extra_download_gb(cfg, following, style == "reference" and len(plan) > 1, body.effects)
         return {"clips": 1, "renders": len(plan), "sequence_plan": plan, "seconds": target,
                 "continuity": style, "preset": quality,
                 "visible_frames": sequence.visible_frames(plan, target, style),
-                **estimate_batch(gpu, 1, opening, equivalent, cfg, max_pods=1)}
+                **estimate_batch(gpu, 1, opening, equivalent, cfg, max_pods=1, extra_gb=extra)}
     name = body.preset or cfg.generation.default_preset
     check_clip_preset(name, body.mode or cfg.generation.default_mode, body.ref_images)
     seconds = controls.clip_seconds(name, seconds)
     max_pods = await request.app.state.orch.max_pods()
+    extra = extra_download_gb(cfg, name, body.mode == "r2v", body.effects)
     return {"clips": clips,
-            **estimate_batch(gpu, clips, preset, seconds, cfg, max_pods=max_pods)}
+            **estimate_batch(gpu, clips, preset, seconds, cfg, max_pods=max_pods, extra_gb=extra)}

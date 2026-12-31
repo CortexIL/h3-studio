@@ -54,3 +54,4 @@ class H3SharpPlusMemory:
 
 
 NODE_CLASS_MAPPINGS = {"H3SharpPlusMemory": H3SharpPlusMemory}
+print("[h3studio] loaded h3_sharp_memory.py (H3SharpPlusMemory)", flush=True)

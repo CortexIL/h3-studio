@@ -13,6 +13,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from .backends.weight_plan import optional_files
+from .config import Config
+from .workflows import ADDON_NODES, build_workflow
+
 # Minutes per clip at the reference point: 1344x768, 30 steps, 10 seconds.
 # The 5090 figure is measured (2026-09-14: a 4 s Best clip took 593 s of GPU,
 # a 4 s Quick clip 98 s); the rest are the L40-class sessions of 2026-09-12.
@@ -62,7 +66,7 @@ def startup_minutes(cfg: Any = None) -> float:
     if cfg is not None:
         weights = getattr(cfg, "weights", None)
         if weights is not None:
-            gb = weights.total_gb_hint()
+            gb = weights.startup_gb_hint()
     return round(FIXED_BOOT_MINUTES + gb / DOWNLOAD_GB_PER_MINUTE, 1)
 
 
@@ -86,23 +90,38 @@ def minutes_per_clip(gpu: str, preset: Any, seconds: int, cfg: Any = None) -> fl
     )
 
 
+def extra_download_gb(cfg: Config, quality: str, references: bool,
+                      effects: list[str]) -> float:
+    """Quote one fresh pod using the same reference LoRA and effects as dispatch."""
+    if not references and not effects and not cfg.generation.preset(quality).lab:
+        return 0.0
+    job = {"mode": "r2v" if references else "t2v", "preset": quality,
+           "ref_images": ["reference.png"] if references else [],
+           "effects": effects, "seed": 0}
+    graph = build_workflow(job, cfg, features=set(ADDON_NODES))
+    return sum(f.gb or 0.0 for f in optional_files(graph, cfg.weights))
+
+
 def estimate_batch(gpu: str, clips: int, preset: Any, seconds: int,
-                   cfg: Any = None, max_pods: int = 1) -> dict[str, Any]:
+                   cfg: Any = None, max_pods: int = 1, *, extra_gb: float = 0) -> dict[str, Any]:
     rate = RATES.get(gpu, DEFAULT_RATE)
     per_clip = minutes_per_clip(gpu, preset, seconds, cfg)
     render_minutes = per_clip * clips
     boot = startup_minutes(cfg)
+    extra = round(extra_gb / DOWNLOAD_GB_PER_MINUTE, 1)
     # The orchestrator's rule: one pod per clip, up to the admin's number.
     pods = max(1, min(max_pods, clips))
     # Every pod pays its own boot; the rendering is shared out between them.
-    total_minutes = render_minutes / pods + boot
-    cost = (render_minutes + boot * pods) / 60.0 * rate
+    total_minutes = render_minutes / pods + boot + extra
+    cost = (render_minutes + (boot + extra) * pods) / 60.0 * rate
     return {
         "gpu": gpu,
         "rate_per_hour": rate,
         "minutes_per_clip": round(per_clip, 2),
         "render_minutes": round(render_minutes, 1),
         "startup_minutes": boot,
+        "extra_download_gb": round(extra_gb, 3),
+        "extra_download_minutes": extra,
         "pods": pods,
         "total_minutes": round(total_minutes, 1),
         "cost_usd": round(cost, 2),

@@ -661,7 +661,7 @@ class Orchestrator:
         if slot.run_id is None:
             if not any(s.ready for s in self.slots):
                 self._notice = ("starting GPU - first boot downloads "
-                                f"~{self.cfg.weights.total_gb_hint():.0f}GB of weights")
+                                f"~{self.cfg.weights.startup_gb_hint():.0f}GB of startup weights")
                 self._user_notice = ("Starting the GPU. The first clip of a session "
                                      "takes a few minutes to begin.")
             await self._open_run(slot, note or self._start_note(slot))
