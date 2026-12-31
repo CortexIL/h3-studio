@@ -11,11 +11,13 @@ checks them against RunPod's schema before a real batch depends on them.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shlex
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,8 @@ import httpx
 
 from ..config import Config
 from ..workflows import ADDON_NODES, SAGE_NODE, build_workflow, normalize_models
-from . import JobResult, PodStatus, StatusCallback
+from . import JobResult, PodStatus, StatusCallback, h3_weights
+from .weight_plan import optional_files, worker_manifest
 from .comfy import ComfyClient, ComfyError, ipv4_transport
 
 
@@ -254,7 +257,7 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         "",
         'note "installing huggingface cli"',
         # hf_transfer is HF's Rust downloader. It is the half of this that does
-        # not need a token, and on 84GB of safetensors it is the half that
+        # not need a token, and on large safetensors it is the half that
         # usually matters; if the wheel is missing for this image the env var
         # below is simply ignored.
         "pip install -q --no-cache-dir 'huggingface_hub[cli,hf_transfer]' >/dev/null 2>&1 || true",
@@ -266,17 +269,41 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         'command -v hf >/dev/null 2>&1 && DL=hf',
         '[ -z "$DL" ] && command -v huggingface-cli >/dev/null 2>&1 && DL=huggingface-cli',
         '[ -z "$DL" ] && die "no huggingface downloader available"',
+        'export H3_WEIGHT_CLI="$(command -v "$DL")"',
         "",
         f"mkdir -p {stage}",
     ]
 
-    total = len(cfg.weights.files)
-    kinds = set()
-    for i, f in enumerate(cfg.weights.files, 1):
+    # The image may create or replace its own custom_nodes during /start.sh.
+    # Register a dedicated directory with ComfyUI's path loader. Fail visibly
+    # before fetching any weights if either required file cannot be written.
+    node_dir = "/opt/h3studio/custom_nodes"
+    memory_node = Path(__file__).with_name("h3_sharp_memory.py").read_text(encoding="utf-8")
+    weight_node = Path(__file__).with_name("h3_weights.py").read_text(encoding="utf-8")
+    startup = cfg.weights.startup_files()
+    total = len(startup)
+    kinds = {f.dst for f in cfg.weights.files}
+    lines += [
+        'note "installing H3 memory and download nodes"',
+        f'H3_NODES={node_dir}',
+        'mkdir -p "$H3_NODES" || die "could not create H3 node folder"',
+        'cat > "$H3_NODES/h3_sharp_memory.py" <<\'H3MEMORY\'',
+        memory_node.rstrip(),
+        'H3MEMORY',
+        '[ "$?" = 0 ] || die "could not install H3 memory patch"',
+        'cat > "$H3_NODES/h3_weights.py" <<\'H3WEIGHTS\'',
+        weight_node.rstrip(),
+        f"FILES.update({worker_manifest(cfg.weights)!r})",
+        'H3WEIGHTS',
+        '[ "$?" = 0 ] || die "could not install H3 weight loader"',
+        'python3 -m py_compile "$H3_NODES/h3_sharp_memory.py" "$H3_NODES/h3_weights.py" '
+        '|| die "invalid H3 node files"',
+        'mkdir -p ' + ' '.join(shlex.quote(f"{stage}/{k}") for k in sorted(kinds))
+        + ' || die "could not create H3 model folders"',
+    ]
+    for i, f in enumerate(startup, 1):
         repo, src = shlex.quote(f.repo or cfg.weights.repo), shlex.quote(f.path or f.src)
         name = f.src.rsplit("/", 1)[-1]
-        kind = f.src.split("/", 1)[0]            # diffusion_models/x.safetensors -> diffusion_models
-        kinds.add(kind)
         # Downloaded into the stage root, not into stage/<kind>. huggingface-cli keeps
         # the repo's own directory structure inside --local-dir, so pointing it at the
         # subfolder produced stage/vae/vae/file.safetensors - one level too deep. The
@@ -306,7 +333,7 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
 
     # extra_model_paths.yaml is ComfyUI's supported way to use models stored outside
     # its tree, so nothing has to be copied into a directory the image manages.
-    yaml_lines = ["h3studio:", f"    base_path: {stage}"]
+    yaml_lines = ["h3studio:", f"    base_path: {stage}", f"    custom_nodes: {node_dir}"]
     yaml_lines += [f"    {k}: {k}" for k in sorted(kinds)]
     paths_yaml = "\n".join(yaml_lines)
 
@@ -317,8 +344,15 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         'note "installing sage attention (optional)"',
         "pip install -q --no-cache-dir sageattention >/dev/null 2>&1 "
         '&& note "sage attention installed" || note "sage attention unavailable, rendering the stock way"',
-        'CN=$(find /workspace -maxdepth 3 -type d -name custom_nodes 2>/dev/null | head -1)',
-        'if [ -n "$CN" ] && [ ! -d "$CN/ComfyUI-KJNodes" ]; then',
+        # /start.sh copies the baked tree on first boot. Respect bundled
+        # add-ons (especially KJNodes) and the live tree on later starts.
+        # Never create a partial ComfyUI tree before the copy.
+        'CN="$H3_NODES"',
+        'for candidate in /workspace/runpod-slim/ComfyUI/custom_nodes '
+        '/workspace/ComfyUI/custom_nodes /opt/comfyui-baked/custom_nodes; do',
+        '  if [ -d "$candidate" ]; then CN="$candidate"; break; fi',
+        'done',
+        'if [ ! -d "$CN/ComfyUI-KJNodes" ]; then',
         '  git clone -q --depth 1 https://github.com/kijai/ComfyUI-KJNodes "$CN/ComfyUI-KJNodes" '
         '&& pip install -q --no-cache-dir -r "$CN/ComfyUI-KJNodes/requirements.txt" >/dev/null 2>&1 '
         '|| note "KJNodes unavailable, rendering the stock way"',
@@ -329,32 +363,26 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
     # effort too: without one, only the Lab clips that need it fail, by name.
     for folder, url, commit in ADDON_NODE_PACKS:
         lines += [
-            f'if [ -n "$CN" ] && [ ! -d "$CN/{folder}" ]; then',
+            f'if [ ! -d "$CN/{folder}" ]; then',
             f'  git clone -q {url} "$CN/{folder}" '
             f'&& git -C "$CN/{folder}" checkout -q {commit} '
             f'|| note "{folder} unavailable, its Lab add-on will not run on this pod"',
             'fi',
         ]
 
-    # Sharp+ and regular jobs can share a worker. Install a model wrapper,
-    # never set --disable-comfy-compiler on the pod's global launch command.
-    memory_node = Path(__file__).with_name("h3_sharp_memory.py").read_text(encoding="utf-8")
     lines += [
-        'if [ -n "$CN" ]; then',
-        '  cat > "$CN/h3_sharp_memory.py" <<\'H3MEMORY\'',
-        memory_node.rstrip(),
-        'H3MEMORY',
-        'fi',
         "",
         f"cat > {stage}/paths.yaml <<'H3YAML'\n{paths_yaml}\nH3YAML",
+        '[ "$?" = 0 ] || die "could not register H3 paths"',
         # The image reads this file and appends it to ComfyUI's own arguments, which
         # is why we work through it rather than launching ComfyUI ourselves: /start.sh
         # also sets up FileBrowser, Jupyter and the venv, and replacing it broke all
         # of that silently.
         'ARGS=/workspace/runpod-slim/comfyui_args.txt',
-        'mkdir -p "$(dirname $ARGS)"',
+        'mkdir -p "$(dirname $ARGS)" || die "could not create ComfyUI settings folder"',
         f'echo "--extra-model-paths-config {stage}/paths.yaml '
         f'{COMFY_MEMORY_FLAGS}" > $ARGS',
+        '[ "$?" = 0 ] || die "could not register H3 nodes with ComfyUI"',
         "",
         # Release :8188 before /start.sh launches ComfyUI, or ComfyUI cannot bind and
         # the pod looks healthy while serving nothing but progress messages.
@@ -388,6 +416,15 @@ class RunpodError(RuntimeError):
         return 400 <= self.status < 500 and not self.is_capacity
 
 
+@dataclass
+class _Preparation:
+    """One clip keeps its original queue id through both Comfy prompts."""
+    files: list[str]
+    gb: float
+    graph: dict[str, Any]
+    render_id: str | None = None
+
+
 class RunpodBackend:
     name = "runpod"
 
@@ -407,8 +444,10 @@ class RunpodBackend:
         self._rate_per_hour: float = 0.0
         self._gpu_used: str = ""
         self._comfy: ComfyClient | None = None
-        self._features: set[str] | None = None   # asked once per pod
+        self._features: set[str] | None = None   # recheck missing required nodes
         self._features_pod: str | None = None
+        self._installed: set[str] = set()
+        self._preparations: dict[str, _Preparation] = {}
         self._sequence_checked: ComfyClient | None = None
         self._detail = ""
         self._missing_404s = 0
@@ -426,6 +465,10 @@ class RunpodBackend:
 
     @_pod_id.setter
     def _pod_id(self, value: str | None) -> None:
+        if self.__pod_id != value:
+            self._features = None
+            self._installed.clear()
+            self._preparations.clear()
         if self.__pod_id:
             self._claimed.discard(self.__pod_id)
         self.__pod_id = value
@@ -516,8 +559,14 @@ class RunpodBackend:
         # RUNNING is not the same as ready - the weights are still downloading.
         if self._comfy and await self._comfy.is_alive():
             self._bootstrap_seen = True
+            detail = self._detail or "ready"
+            for prep in self._preparations.values():
+                if not prep.render_id:
+                    size = f"~{prep.gb:.1f} GB" if prep.gb >= 0.1 else "<0.1 GB"
+                    detail = f"Preparing extra models for this clip ({len(prep.files)} files, {size})"
+                    break
             return PodStatus(state="ready", endpoint=self._endpoint(), pod_id=self._pod_id,
-                             uptime_s=uptime, detail=self._detail or "ready")
+                             uptime_s=uptime, detail=detail)
         detail = await self._bootstrap_progress()
         # A bootstrap that failed parks itself and keeps saying so. Surfacing that as
         # an error rather than "still booting" is the difference between a visible
@@ -609,7 +658,7 @@ class RunpodBackend:
         """Take over a pod this app already started, instead of making another.
 
         Without this, restarting the app - or having run the smoketest first - starts
-        a *second* pod while the first keeps billing, and re-downloads 56GB it does
+        a *second* pod while the first keeps billing, and re-downloads weights it does
         not need. The pod name prefix is the marker; anything else on the account is
         left alone.
         """
@@ -891,12 +940,8 @@ class RunpodBackend:
             raise RuntimeError("pod not ready")
         return await self._comfy.upload_image(data, name)
 
-    async def _pod_features(self) -> set[str]:
-        """What this pod has beyond stock ComfyUI, asked once per pod.
-
-        A missing optional node must cost nothing more than the stock render;
-        a failed question is treated as "nothing", never as an error.
-        """
+    async def _pod_features(self, addon: str = "") -> set[str]:
+        """Cache optional capabilities. Verify required misses against the full registry."""
         # Keyed by pod: a replacement pod may have booted without the optional
         # install, and a stale "yes" would send it a node it cannot load.
         if self._features is None or self._features_pod != self._pod_id:
@@ -910,6 +955,24 @@ class RunpodBackend:
                     log.info("no %s node on this pod (%s)", feature, str(e)[:120])
             self._features = found
             self._features_pod = self._pod_id
+        required = {addon} if addon else set()
+        if addon == "sol":
+            required.add("sol_memory")
+        if required - self._features:
+            # A proxy blip on one /object_info/<node> request must not poison
+            # every subsequent retry, especially for the Sharp+ memory guard.
+            try:
+                info = await self._comfy.object_info()  # type: ignore[union-attr]
+                if not isinstance(info, dict) or not info:
+                    raise ValueError("empty ComfyUI registry")
+            except Exception as e:
+                raise RuntimeError(
+                    "Could not verify the required ComfyUI nodes. Retry once the GPU responds."
+                ) from e
+            self._features.update(k for k, name in ADDON_NODES.items() if name in info)
+            if required - self._features:
+                log.warning("ComfyUI registry is missing %s",
+                            sorted(ADDON_NODES[k] for k in required - self._features))
         return self._features
 
     async def _check_sequence(self, style: str = "reference") -> None:
@@ -953,11 +1016,44 @@ class RunpodBackend:
             raise RuntimeError("pod not ready")
         if job.get("sequence_done") is not None:
             await self._check_sequence(job.get("sequence_style") or "reference")
-        features = await self._pod_features()
+        features = await self._pod_features(self.cfg.generation.preset(job.get("preset")).addon)
         if job.get("sage") is False:
             # The pod has the node; the Admin switch says not to use it.
             features = features - {"sage"}
         graph = build_workflow(job, self.cfg, features=features)
+        extra = [f for f in optional_files(graph, self.cfg.weights) if f.src not in self._installed]
+        if extra:
+            # Do not wait on a multi-GB transfer in the shared dispatch loop.
+            # The worker validates loader choices at submission, so submit the
+            # unchanged graph only after the separate download prompt succeeds.
+            files = [f.src for f in extra]
+            op = {"class_type": h3_weights.NODE, "inputs": {"files": json.dumps(files)}}
+            try:
+                request_id = await self._comfy.queue_prompt({"weights": op})
+            except ComfyError as e:
+                # An already warm, pre-upgrade worker has no preparation node.
+                # Only proceed if the worker explicitly lists every requested
+                # model. Never turn an ambiguous POST or a transfer error into
+                # a second submission, or skip unseen metadata/embeddings.
+                if "/prompt 400:" not in str(e) or h3_weights.NODE not in str(e):
+                    raise
+                self._comfy.invalidate_models()
+                options = await self._comfy.model_options()
+                available = {n.replace("\\", "/").rsplit("/", 1)[-1]
+                             for names in options.values() for n in names}
+                if not all(f.dst not in ("vdn", "embeddings") and
+                           f.src.rsplit("/", 1)[-1] in available for f in extra):
+                    raise RuntimeError("This pod lacks the H3 model loader and required files "
+                                       "could not be confirmed. This clip needs an updated pod.") from e
+                self._installed.update(files)
+                return await self._queue_render(graph)
+            self._preparations[request_id] = _Preparation(files, sum(f.gb or 0 for f in extra), graph)
+            return request_id
+        return await self._queue_render(graph)
+
+    async def _queue_render(self, graph: dict[str, Any]) -> str:
+        if not self._comfy:
+            raise RuntimeError("pod not ready")
         # Reconcile the template's model filenames with what this pod actually has,
         # rather than trusting names captured whenever the template was exported.
         try:
@@ -969,6 +1065,13 @@ class RunpodBackend:
         return await self._comfy.queue_prompt(graph)
 
     async def poll(self, remote_id: str) -> JobResult:
+        prep = self._preparations.get(remote_id)
+        result = await self._poll_prompt(prep.render_id if prep and prep.render_id else remote_id, prep)
+        if result.state in ("done", "failed"):
+            self._preparations.pop(remote_id, None)
+        return result
+
+    async def _poll_prompt(self, remote_id: str, prep: _Preparation | None) -> JobResult:
         if not self._comfy:
             return JobResult(state="failed", error="pod not ready")
         try:
@@ -991,7 +1094,22 @@ class RunpodBackend:
         if state == "failed":
             return JobResult(state="failed", error=err)
         if state != "done":
+            if prep and not prep.render_id and (hist.get("status") or {}).get("status_str") == "error":
+                return JobResult(state="failed", error="H3 model preparation was interrupted")
             return JobResult(state="running")
+        if prep and not prep.render_id:
+            if self._preparations.get(remote_id) is not prep:
+                return JobResult(state="lost")
+            ready = (hist.get("outputs") or {}).get("weights") or {}
+            if ready.get("h3_ready") != prep.files:
+                return JobResult(state="failed", error="ComfyUI did not confirm the requested models")
+            self._installed.update(prep.files)
+            self._comfy.invalidate_models()
+            try:
+                prep.render_id = await self._queue_render(prep.graph)
+            except Exception as e:
+                return JobResult(state="failed", error=f"submitting after model download failed: {e}")
+            return JobResult(state="pending")
         outs = ComfyClient.find_video_outputs(hist)
         if not outs:
             return JobResult(state="failed", error="workflow finished but produced no video")
@@ -1006,9 +1124,12 @@ class RunpodBackend:
     async def cancel(self, remote_id: str) -> None:
         if not self._comfy:
             return
+        prep = self._preparations.get(remote_id)
+        prompt_id = prep.render_id if prep and prep.render_id else remote_id
         running, pending = await self._comfy.queued_ids()
-        if remote_id in pending:
-            await self._comfy.delete_queued(remote_id)
+        if prompt_id in pending:
+            await self._comfy.delete_queued(prompt_id)
         # Only when it is ours: /interrupt stops whatever is executing.
-        if remote_id in running:
+        if prompt_id in running:
             await self._comfy.interrupt()
+        self._preparations.pop(remote_id, None)

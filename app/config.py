@@ -61,6 +61,9 @@ REGEN_UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 class WeightFile(BaseModel):
     dst: str
     src: str
+    # Download on first use by a render on this pod. The complete manifest
+    # still governs disk capacity, RAM sizing and offline validation.
+    on_demand: bool = False
     # Another Hugging Face repo than the model's own. The path inside it must
     # still start with the ComfyUI folder the file belongs in - unless `path`
     # says where the file really sits in that repo.
@@ -78,7 +81,7 @@ class WeightFile(BaseModel):
 
 class WeightsCfg(BaseModel):
     repo: str = "Comfy-Org/MiniMax-H3"
-    # Exactly what the i2v workflow loads, plus the turbo LoRA. The names must
+    # Core rendering files plus the on-demand extensions. The names must
     # match the template's own model names - ComfyUI finds them by basename - so
     # `tests/test_weights.py` fails if a template ever asks for a file that is
     # not listed here. An empty list is not a harmless default: the pod boots
@@ -96,22 +99,23 @@ class WeightsCfg(BaseModel):
             WeightFile(src="loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
                        dst="loras", gb=1.96),
             # Effect presets: community prompt embeddings, a megabyte each.
-            *[WeightFile(src=f"embeddings/minimaxh3_{name}.safetensors", dst="embeddings", gb=0.001)
+            *[WeightFile(src=f"embeddings/minimaxh3_{name}.safetensors", dst="embeddings",
+                         gb=0.001, on_demand=True)
               for name in ("art_is_explosion", "blooming_flowers", "bullet_time", "dark_magic",
                            "fire_breath", "four_seasons", "kiss_camera", "spiral_ascent",
                            "storm_magic", "truman_show")],
             # References mode: the ref2va checkpoint and its own turbo LoRA. A
             # second 21 GB model; the pod swaps them as jobs alternate.
             WeightFile(src="diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-                       dst="diffusion_models", gb=20.97),
+                       dst="diffusion_models", gb=20.97, on_demand=True),
             WeightFile(src="loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
-                       dst="loras", gb=1.96),
+                       dst="loras", gb=1.96, on_demand=True),
             # The 8-step References shortcut (lightx2v, 2026-09-03): what Balanced
             # and Sharp use in References mode. Comfy-Org has not repackaged it.
             WeightFile(repo="lightx2v/Minimax-h3-Turbo",
                        path="minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
                        src="loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
-                       dst="loras", gb=1.96),
+                       dst="loras", gb=1.96, on_demand=True),
             # Sharp: the community blend that tops the blind H3 acceleration
             # arena (multimodalart, ~3,600 votes per entry). The original carries
             # time-conditioning keys for the unpruned model; this repack is the
@@ -121,25 +125,30 @@ class WeightsCfg(BaseModel):
             # The upscaler behind "Upscale 2x": Real-ESRGAN, the same family
             # Upscayl ships, loaded by ComfyUI's own upscale nodes.
             WeightFile(repo="fofr/comfyui", src="upscale_models/RealESRGAN_x2.pth",
-                       dst="upscale_models", gb=0.067),
-            # ---- Lab add-ons: downloaded on every pod (owner, 2026-12-18), used
-            # only by the developer-only presets marked `lab` below. ----
+                       dst="upscale_models", gb=0.067, on_demand=True),
+            # Lab add-ons are fetched only on the pod running the experiment.
             WeightFile(repo=REGEN_REPO, path=f"lora/{REGEN_LORA}", src=f"loras/{REGEN_LORA}",
-                       dst="loras", gb=12.452),
+                       dst="loras", gb=12.452, on_demand=True),
             WeightFile(repo=REGEN_REPO, path=f"lora/{REGEN_CURVE}", src=f"loras/{REGEN_CURVE}",
-                       dst="loras", gb=1.239),
+                       dst="loras", gb=1.239, on_demand=True),
             WeightFile(repo=REGEN_REPO, path=f"vae_fast/{REGEN_VAE}", src=f"vae/{REGEN_VAE}",
-                       dst="vae", gb=6.471),
+                       dst="vae", gb=6.471, on_demand=True),
             WeightFile(repo=REGEN_REPO, path=f"latent_upsampler/{REGEN_UPSCALER}",
                        src=f"latent_upscale_models/{REGEN_UPSCALER}",
-                       dst="latent_upscale_models", gb=0.691),
-            WeightFile(src=f"loras/{PIKA_FL2VA}", dst="loras", gb=1.96),
-            WeightFile(src=f"loras/{PIKA_REF2VA}", dst="loras", gb=1.96),
+                       dst="latent_upscale_models", gb=0.691, on_demand=True),
+            WeightFile(src=f"loras/{PIKA_FL2VA}", dst="loras", gb=1.96, on_demand=True),
+            WeightFile(src=f"loras/{PIKA_REF2VA}", dst="loras", gb=1.96, on_demand=True),
             *[WeightFile(repo=VDN_REPO, path=rel, src=f"vdn/{VDN_NAME}/{rel}", dst="vdn",
-                         gb=gb or 1e-7)   # a few-hundred-byte json
+                         gb=gb or 1e-7, on_demand=True)   # a few-hundred-byte json
               for rel, gb in VDN_FILES],
         ]
     )
+
+    def startup_files(self) -> list[WeightFile]:
+        return [f for f in self.files if not f.on_demand]
+
+    def startup_gb_hint(self) -> float:
+        return round(sum(f.gb or 12.0 for f in self.startup_files()), 1)
 
     def total_gb_hint(self) -> float:
         known = [f.gb for f in self.files if f.gb]
@@ -206,14 +215,13 @@ class RunpodCfg(BaseModel):
     # 0 = derive from the weight sizes. RunPod defaults this to 8GB, which is far
     # below what staging a 27GB checkpoint through RAM needs.
     min_ram_gb: int = 0
-    # The weights alone are ~56GB and the ComfyUI image is tens of GB more, so
-    # 80 left no room: a download that fills the disk fails as "download failed".
-    # 2026-12-18: the Lab add-ons took the weights from ~87 to ~108 GB.
+    # A long session can use the whole ~112 GB catalog in addition to
+    # the image, temporary files and outputs. Keep the full disk allocation.
     container_disk_gb: int = 180
     network_volume_id: str = ""
     data_center_ids: list[str] = Field(default_factory=list)
     # A HuggingFace read token for the weight download. Without one the pod
-    # downloads 84GB anonymously and HF says so in the log: "You are sending
+    # downloads anonymously and HF says so in the log: "You are sending
     # unauthenticated requests to the HF Hub... set a HF_TOKEN to enable higher
     # rate limits and faster downloads." Boot is most of a second pod's cost, so
     # this is the cheapest thing that can move it. The weights repo is public, so

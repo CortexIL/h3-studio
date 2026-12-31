@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.backends.runpod_pod import _bootstrap_cmd, min_ram_for
+from app.backends.weight_plan import worker_manifest
 from app.config import Config
 
 TEMPLATES = sorted((Path(__file__).resolve().parent.parent / "app" / "workflows").glob("*.json"))
@@ -61,18 +62,31 @@ def test_the_pod_asks_for_ram_that_holds_the_two_largest_models():
     assert min_ram_for(cfg) >= two_largest
 
 
-def test_the_bootstrap_downloads_every_file():
+def test_the_bootstrap_downloads_only_core_models_and_installs_the_rest_as_an_allowlist():
     cfg = Config()
     script = "\n".join(_bootstrap_cmd(cfg))
+    assert len(cfg.weights.startup_files()) == script.count("$DL download ") == 7
+    assert cfg.weights.startup_gb_hint() == 58.8
+    assert cfg.weights.total_gb_hint() == 112.0
+    source = script.split("<<'H3WEIGHTS'\n")[1].split("\nH3WEIGHTS\n")[0]
+    namespace = {}
+    exec(compile(source, "h3_weights.py", "exec"), namespace)
+    assert namespace["FILES"] == worker_manifest(cfg.weights)
+    assert len(namespace["FILES"]) == 28
+    assert namespace["NODE"] in namespace["NODE_CLASS_MAPPINGS"]
     for f in cfg.weights.files:
-        assert f.src in script
-        assert f"download failed: {f.src.rsplit('/', 1)[-1]}" in script
+        assert f"    {f.dst}: {f.dst}\n" in script
+        assert (f"download failed: {f.src.rsplit('/', 1)[-1]}" in script) == (not f.on_demand)
+        if f.on_demand:
+            assert namespace["FILES"][f.src][:2] == (f.repo or cfg.weights.repo, f.path or f.src)
+        else:
+            assert f.src not in namespace["FILES"]
 
 
 def test_a_file_kept_elsewhere_in_its_repo_is_moved_into_place():
     cfg = Config()
     script = "\n".join(_bootstrap_cmd(cfg))
-    moved = [f for f in cfg.weights.files if f.path and f.path != f.src]
+    moved = [f for f in cfg.weights.startup_files() if f.path and f.path != f.src]
     assert moved, "the community LoRAs sit at their repo root"
     for f in moved:
         assert f.src.startswith(f.dst + "/")

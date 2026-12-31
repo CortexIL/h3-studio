@@ -1,4 +1,4 @@
-"""How the pod is told to fetch 84GB from HuggingFace.
+"""How the pod is told to fetch its models from Hugging Face.
 
 Boot is most of what a second pod costs, and the pod was downloading
 anonymously - HF rate-limits that and says so in the log. These pin the two

@@ -133,7 +133,7 @@ async def amain() -> int:
         log(lines, f"endpoint: {backend._endpoint()}")
 
         log(lines, f"waiting for ComfyUI "
-                   f"(downloads ~{cfg.weights.total_gb_hint():.0f}GB of weights first)...")
+                   f"(downloads ~{cfg.weights.startup_gb_hint():.0f}GB of weights first)...")
         # Report on detail changes, not just state changes: the whole download runs
         # inside a single "booting" state, so keying on state alone gives ten silent
         # minutes - which is exactly what made the earlier failures so hard to read.

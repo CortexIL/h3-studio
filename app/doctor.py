@@ -140,7 +140,8 @@ async def check_weights(cfg: config_mod.Config) -> None:
             # in app/config.py when it appears.
             line(WARN, "the weight sizes in app/config.py are out of date - "
                        f"the repo now totals {total / 1e9:.1f}GB")
-        line(OK, f"all {len(cfg.weights.files)} weight files exist ({gb:.1f}GB per session)")
+        line(OK, f"all {len(cfg.weights.files)} weight files exist "
+                 f"({cfg.weights.startup_gb_hint():.1f}GB at startup, {gb:.1f}GB in total)")
         disk = cfg.runpod.container_disk_gb
         if disk < gb + 25:
             line(BAD, f"container_disk_gb is {disk} but the weights alone are {gb:.0f}GB. "
@@ -323,12 +324,13 @@ def check_config(cfg: config_mod.Config) -> bool:
     # No output folder to check: finished clips go to the object store, and the
     # container filesystem is not written to at all.
 
-    if not cfg.weights.files:
-        line(BAD, "weights.files is empty - the pod would start with no model.")
+    if not cfg.weights.startup_files():
+        line(BAD, "no startup weights configured - the pod would start with no model.")
         ok = False
     else:
-        line(OK, f"{len(cfg.weights.files)} weight file(s) configured "
-                 f"(~{cfg.weights.total_gb_hint():.0f}GB to download per session)")
+        line(OK, f"{len(cfg.weights.startup_files())} startup weight files "
+                 f"(~{cfg.weights.startup_gb_hint():.0f}GB), "
+                 f"~{cfg.weights.total_gb_hint():.0f}GB with all optional models")
 
     if cfg.runpod.network_volume_id:
         line(WARN, "network volume set: faster boots, but it bills ~$0.07/GB/month "
@@ -336,8 +338,8 @@ def check_config(cfg: config_mod.Config) -> bool:
     else:
         from .estimate import startup_minutes
         mins = startup_minutes(cfg)
-        line(OK, f"no network volume - weights re-download each session "
-                 f"(~{mins:.0f} min, a few cents)")
+        line(OK, f"no network volume - startup weights re-download each session "
+                 f"(~{mins:.0f} min), other models on first use")
 
     if cfg.budget.session_limit_usd <= 0:
         line(BAD, "budget.session_limit_usd is 0 - nothing would stop a runaway pod.")
