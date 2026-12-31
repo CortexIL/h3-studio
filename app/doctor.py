@@ -248,6 +248,10 @@ def _check_fields(spec: dict, schema: dict, body: dict, at: str = "") -> list[st
             bad.append(f"{at}{key}: {value!r} is not one of {field['enum']}")
         elif isinstance(value, dict):
             bad += _check_fields(spec, field, value, f"{at}{key}.")
+        elif isinstance(value, list) and "items" in field:
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    bad += _check_fields(spec, field["items"], item, f"{at}{key}[{index}].")
     return bad
 
 
@@ -332,10 +336,14 @@ def check_config(cfg: config_mod.Config) -> bool:
                  f"(~{cfg.weights.startup_gb_hint():.0f}GB), "
                  f"~{cfg.weights.total_gb_hint():.0f}GB with all optional models")
 
+    if cfg.runpod.global_volume_id:
+        mode = "read and populate (use a single worker)" if cfg.runpod.global_volume_seed else "read only"
+        line(OK, f"Global Volume cache for verified core models: {mode}. "
+                 "Cache misses use Hugging Face. Storage requests may incur charges.")
     if cfg.runpod.network_volume_id:
         line(WARN, "network volume set: faster boots, but it bills ~$0.07/GB/month "
                    "even while the pod is off. Only worth it if you generate most days.")
-    else:
+    elif not cfg.runpod.global_volume_id:
         from .estimate import startup_minutes
         mins = startup_minutes(cfg)
         line(OK, f"no network volume - startup weights re-download each session "

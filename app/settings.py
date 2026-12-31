@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     admin_email: str | None = None
     admin_password: str | None = None
     runpod_api_key: str = ""
+    # Existing, dedicated model cache. A normal web worker only reads it.
+    runpod_global_volume_id: str = ""
+    runpod_global_volume_seed: bool = False
     # 'off' rather than 'auto': auto rents a GPU the moment anyone queues, and a
     # fresh deploy should never start billing before an admin says so.
     pod_policy: Literal["auto", "keep-warm", "off"] = "off"
@@ -63,6 +66,21 @@ class Settings(BaseSettings):
         if len(v) < 32:
             raise ValueError("SESSION_SECRET must be at least 32 characters")
         return v
+
+    @field_validator("runpod_global_volume_id")
+    @classmethod
+    def _volume_id(cls, v: str) -> str:
+        v = v.strip()
+        if v and (len(v) > 191 or not v.isascii()
+                  or not all(c.isalnum() or c in "_-" for c in v)):
+            raise ValueError("RUNPOD_GLOBAL_VOLUME_ID must be a volume ID")
+        return v
+
+    @model_validator(mode="after")
+    def _volume_seed_needs_id(self) -> "Settings":
+        if self.runpod_global_volume_seed and not self.runpod_global_volume_id:
+            raise ValueError("Seeding requires RUNPOD_GLOBAL_VOLUME_ID")
+        return self
 
     @model_validator(mode="after")
     def _s3_needs_its_credentials(self) -> "Settings":
