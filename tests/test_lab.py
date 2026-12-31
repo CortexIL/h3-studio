@@ -15,7 +15,7 @@ from app.workflows import (REGEN_PRESET, VDN_NODE_ID, SAGE_NODE_ID, WorkflowErro
 from tests.conftest import sign_in
 from tests.test_upscale import _finished, needs_ffmpeg
 
-LAB_PRESETS = ("lab_vdn", "lab_pika", "lab_regen1080", "sharp_plus")
+LAB_PRESETS = ("lab_vdn", "lab_pika", "lab_regen1080")
 
 
 def _by_class(graph, cls):
@@ -34,8 +34,8 @@ async def test_an_ordinary_account_is_not_a_developer_and_cannot_use_the_lab(cli
     me = (await client.get("/api/me")).json()
     assert me["is_developer"] is False
     config = (await client.get("/api/status")).json()["config"]
-    assert "sharp_plus" not in config["presets"]
-    assert "sharp_plus" not in config["estimate"]["minutes_per_10s"]
+    assert not config["presets"]["sharp_plus"]["hidden"]
+    assert "sharp_plus" in config["estimate"]["minutes_per_10s"]
     assert (await client.get("/api/lab/jobs")).status_code == 403
     r = await client.post("/api/lab/compare", json={"prompt": "p"})
     assert r.status_code == 403
@@ -151,10 +151,11 @@ async def test_sharp_pair_shares_one_seed_and_job_settings(client, db):
         assert j["prompt"] == opts["prompt"] and j["seconds"] == 13 and j["keep_audio"]
 
 
-def test_sharp_plus_is_opt_in_only():
+def test_sharp_plus_is_a_public_option_but_does_not_change_lab_defaults():
     from app.routes.lab import Compare
     assert Compare(prompt="sky").versions == ["balanced", "sharp", "lab_vdn", "lab_pika"]
-    assert not Config().generation.allows("sharp_plus", developer=False)
+    assert Config().generation.allows("sharp_plus", developer=False)
+    assert not Config().generation.preset("sharp_plus").lab
     with pytest.raises(WorkflowError, match="BlockSparseAttention"):
         build_workflow(_job("sharp_plus"), Config(), features={"sage"})
     with pytest.raises(WorkflowError, match="memory patch"):

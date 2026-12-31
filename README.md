@@ -48,6 +48,11 @@ its jobs name, so a whole lip-synced song goes up in one file:
               "name": "scene-02-A" } ] }
 ```
 
+Choose **Sharp+** in Studio or set `"preset": "sharp_plus"` in a batch to make
+a single 4–25 second clip from text or one starting image, with optional
+sound. The other single-clip presets support 4–15 seconds. Continuous video
+uses its own scene lengths.
+
 A clip is known by its `name`, or by its picture's filename when it has none:
 that is its heading in the queue and the archive, what search finds, and the file
 it downloads as (`scene-01-A.mp4`). The name never touches the prompt, which is

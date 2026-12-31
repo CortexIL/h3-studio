@@ -184,7 +184,12 @@ interface ComposeState extends Draft {
   restore: (draft: Draft) => void
 }
 
-export const SECONDS = { min: 4, max: 15 } as const
+export const SECONDS = { min: 4, max: 15, sharpPlusMax: 25 } as const
+export const CLIP_PRESETS = ['turbo', 'balanced', 'sharp', 'sharp_plus', 'final']
+
+export const maxClipSeconds = (preset: string) => preset === 'sharp_plus' ? SECONDS.sharpPlusMax : SECONDS.max
+export const supportsClipPreset = (preset: string, mode: Mode) =>
+  preset !== 'sharp_plus' || mode === 't2v' || mode === 'i2v'
 export const STEPS = { min: 1, max: 60 } as const
 export const SHIFT = { min: 0.5, max: 40 } as const
 export const SIZE = { min: 256, max: 2048, multiple: 32, maxArea: 1920 * 1088 } as const
@@ -195,6 +200,13 @@ export const TAKES = { min: 1, max: 10 } as const
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, Math.round(Number.isFinite(value) ? value : min)))
+
+// Update these together so a preset or input change cannot leave a 25 s
+// duration on an ordinary clip. Extend also inherits its source's preset.
+function clipSettings(mode: Mode, requested: string, seconds: number) {
+  const preset = supportsClipPreset(requested, mode) ? requested : 'sharp'
+  return { mode, preset, seconds: clamp(seconds, SECONDS.min, maxClipSeconds(preset)) }
+}
 
 const patched = (tile: RefTile | null, id: string, patch: Partial<RefTile>) =>
   tile && tile.id === id ? { ...tile, ...patch } : tile
@@ -246,9 +258,9 @@ export const useCompose = create<ComposeState>()(
       setSplit: (split) =>
         set((s) => ({ split, shots: split === 'shots' && s.shots.length < 2 ? [newShot(), newShot()] : s.shots })),
       setShots: (shots) => set({ shots }),
-      setSeconds: (seconds) => set({ seconds: clamp(seconds, SECONDS.min, SECONDS.max) }),
-      setPreset: (preset) => set({ preset }),
-      setMode: (mode) => set({ mode }),
+      setSeconds: (seconds) => set((s) => ({ seconds: clamp(seconds, SECONDS.min, maxClipSeconds(s.preset)) })),
+      setPreset: (preset) => set((s) => clipSettings(s.mode, preset, s.seconds)),
+      setMode: (mode) => set((s) => clipSettings(mode, s.preset, s.seconds)),
       setTakes: (takes) => set({ takes: clamp(takes, TAKES.min, TAKES.max) }),
       setKeepAudio: (keepAudio) => set({ keepAudio }),
       setSound: (sound) => set({ sound }),
@@ -314,9 +326,7 @@ export const useCompose = create<ComposeState>()(
             ? s
             : {
                 initialized: true,
-                seconds: clamp(config.default_seconds, SECONDS.min, SECONDS.max),
-                preset: config.presets[config.default_preset] ? config.default_preset : s.preset,
-                mode: config.default_mode,
+                ...clipSettings(config.default_mode, config.presets[config.default_preset] ? config.default_preset : s.preset, config.default_seconds),
                 keepAudio: config.keep_audio ?? s.keepAudio,
               },
         ),
@@ -342,9 +352,7 @@ export const useCompose = create<ComposeState>()(
             advanced: Boolean(job.steps || job.shift_video || job.shift_audio || job.effects?.length) },
           portrait: (job.height ?? 0) > (job.width ?? 0),
           split: 'single',
-          seconds: clamp(job.seconds, SECONDS.min, SECONDS.max),
-          preset: job.preset,
-          mode: job.mode,
+          ...clipSettings(job.mode, job.preset, job.seconds),
           takes: 1,
           // Every slot is set, never merged: a leftover frame from the previous
           // draft would ride along into a job that has nothing to do with it.
@@ -386,7 +394,7 @@ export const useCompose = create<ComposeState>()(
           refVideos: [], refAudios: [], effects: [],
           shots: s.split === 'shots' ? [newShot(), newShot()] : s.shots,
         })),
-      restore: (draft) => set({ ...draft }),
+      restore: (draft) => set({ ...draft, ...clipSettings(draft.mode, draft.preset, draft.seconds) }),
     }),
     {
       name: 'h3.compose',
@@ -498,6 +506,7 @@ const keyframeTiles = (s: Pick<Draft, 'keyframes' | 'audio' | 'mode'>) =>
 
 /** Why the queue button is disabled, or null when it is not. */
 export type Block =
+  | 'sharp-plus-image'
   | 'prompt' | 'uploading' | 'upload-failed' | 'start-frame' | 'end-frame' | 'extend-source' | 'controls' | 'keyframes' | 'references'
 
 /** Why the render controls cannot be sent as they are, or null. Mirrors the server. */
@@ -524,6 +533,7 @@ export function blockedBy(s: Draft): Block | null {
   // must not block this one.
   if (used.some((t) => t.status === 'uploading')) return 'uploading'
   if (used.some((t) => t.status === 'error')) return 'upload-failed'
+  if (s.preset === 'sharp_plus' && s.mode === 'i2v' && s.refs.length > 1) return 'sharp-plus-image'
   if (s.mode === 'flf2v') {
     if (!s.startFrame?.key) return 'start-frame'
     if (!s.endFrame?.key) return 'end-frame'

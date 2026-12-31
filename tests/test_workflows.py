@@ -245,12 +245,12 @@ def test_extend_carries_no_still_frame():
 
 # ---------------------------------------------------------------- the frame grid
 
-@pytest.mark.parametrize("seconds", range(4, 16))
+@pytest.mark.parametrize("seconds", range(4, 26))
 def test_every_clip_is_long_enough_to_anchor_a_guide(seconds):
     """Mirrors the template's own Math Expression node.
 
     Extend anchors a 22-frame guide at frame 0, and MiniMaxH3AddGuide refuses a
-    guide that does not fit. Since seconds is clamped to 4..15 everywhere, the
+    guide that does not fit. Since every clip is at least four seconds, the
     shortest clip the app can ask for is still several times the guide.
     """
     f = max(5, round(seconds * 24))

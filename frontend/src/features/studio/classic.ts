@@ -14,11 +14,10 @@ import { blockedBy, toPayload } from './composeStore'
 /** The modes the studio offered before the beta, in the order it offered them. */
 export const CLASSIC_MODES: Mode[] = ['i2v', 't2v', 'flf2v', 'extend']
 
-/** The qualities, in the order the new panel shows them: the same four, under
- *  the old names. Balanced is the default in both layouts. */
-export const CLASSIC_PRESET_ORDER = ['turbo', 'balanced', 'sharp', 'final']
+export { CLIP_PRESETS as CLASSIC_PRESET_ORDER } from './composeStore'
 
 export const BLOCK_KEY: Partial<Record<Block, Key>> = {
+  'sharp-plus-image': 'compose.block.sharpPlusImage',
   uploading: 'classic.block.uploading',
   'upload-failed': 'classic.block.uploadFailed',
   'start-frame': 'classic.block.startFrame',

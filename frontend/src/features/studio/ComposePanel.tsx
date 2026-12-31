@@ -27,6 +27,7 @@ import { COMPOSE_MODES } from '@/lib/modes'
 import { cn } from '@/lib/utils'
 
 import type { Block, RefTile } from './composeStore'
+import { CLIP_PRESETS, maxClipSeconds, supportsClipPreset } from './composeStore'
 import { SECONDS, TAKES, blockedBy, clipCount, draftOf, tilesUsedBy, toPayload, useCompose, DEFAULT_SHIFT, SHIFT, STEPS, controlsError, controlsPayload, MAX_SHOTS, MIN_SECONDS_PER_SHOT, newShot, promptText, type Shot, type Split, type Transition, MAX_KEYFRAMES, keyframesError, MAX_REF_IMAGES, MAX_REF_MEDIA, EFFECTS, MAX_EFFECTS } from './composeStore'
 import { ExtendSourceDialog } from './ExtendSourceDialog'
 import { CreateHeader } from './CreateHeader'
@@ -44,6 +45,7 @@ const MODE_HINT: Partial<Record<Mode, Key>> = {
 // Why the button is off. 'prompt' is deliberately absent: an empty prompt box
 // already says so itself, and the button keeps its usual name.
 const BLOCK_LABEL: Partial<Record<Block, Key>> = {
+  'sharp-plus-image': 'compose.block.sharpPlusImage',
   uploading: 'compose.block.uploading',
   'upload-failed': 'compose.block.uploadFailed',
   'start-frame': 'compose.block.startFrame',
@@ -490,8 +492,8 @@ export function ComposePanel() {
 
         <div className="grid grid-cols-2 gap-3">
           <div className="grid gap-2">
-            <Label>{t('compose.seconds')}</Label>
-            <NumberStepper label={t('compose.seconds')} value={s.seconds} min={SECONDS.min} max={SECONDS.max} onChange={s.setSeconds} />
+            <Label>{t('compose.seconds')} <bdi className="text-xs text-muted-foreground">{SECONDS.min}–{maxClipSeconds(s.preset)}</bdi></Label>
+            <NumberStepper label={t('compose.seconds')} value={s.seconds} min={SECONDS.min} max={maxClipSeconds(s.preset)} onChange={s.setSeconds} />
           </div>
           <div className="grid gap-2">
             <Label>{t('compose.takes')}</Label>
@@ -592,8 +594,9 @@ const MODE_ITEM_CLASS =
   'relative flex w-full cursor-default items-center gap-2 rounded-sm py-1.5 pe-8 ps-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50'
 
 /** What each speed says about itself. Sizes and times come from the server. */
-const SPEED_DESC: Record<string, Key> = { turbo: 'quality.turbo', balanced: 'quality.balanced', sharp: 'quality.sharp', final: 'quality.final' }
-const SPEED_ORDER = ['turbo', 'balanced', 'sharp', 'final']
+const SPEED_DESC: Record<string, Key> = {
+  turbo: 'quality.turbo', balanced: 'quality.balanced', sharp: 'quality.sharp', sharp_plus: 'quality.sharpPlus', final: 'quality.final',
+}
 
 /** The model's native canvases: 768 pixels on the short side (576 for 21:9, which
  *  at 768 would be bigger than the model can draw). All multiples of 32. */
@@ -623,19 +626,19 @@ function QualityPicker({ config }: { config: PublicConfig | undefined }) {
   const s = useCompose()
   const presets = config?.presets ?? {}
   const speeds = Object.keys(presets)
-    .filter((key) => !presets[key]?.hidden)
-    .sort((a, b) => (SPEED_ORDER.indexOf(a) + 1 || 99) - (SPEED_ORDER.indexOf(b) + 1 || 99))
+    .filter((key) => !presets[key]?.hidden && supportsClipPreset(key, s.mode))
+    .sort((a, b) => (CLIP_PRESETS.indexOf(a) + 1 || 99) - (CLIP_PRESETS.indexOf(b) + 1 || 99))
   const { width, height } = canvasOf(config, s.preset, s.width, s.height)
   // The same table the cost line uses: minutes at 10 s for the preset's own size,
   // scaled by the chosen length and by the pixels of the chosen shape.
-  const minutesFor = (key: string): number | null => {
+  const timeFor = (key: string) => {
+    const seconds = Math.min(s.seconds, maxClipSeconds(key))
     const per10 = config?.estimate.minutes_per_10s[key]
     const p = presets[key]
-    if (per10 === undefined || !p) return null
-    return ((per10 * Math.max(4, s.seconds)) / 10) * ((width * height) / (p.width * p.height))
+    if (per10 === undefined || !p) return ''
+    const min = (per10 * seconds / 10) * ((width * height) / (p.width * p.height))
+    return min < 1 ? t('quality.timeShort', { s: seconds }) : t('quality.time', { min: Math.round(min), s: seconds })
   }
-  const timeText = (min: number | null) =>
-    min === null ? '' : min < 1 ? t('quality.timeShort', { s: s.seconds }) : t('quality.time', { min: Math.round(min), s: s.seconds })
   return (
     <div className="col-span-2 grid gap-2">
       <span id="compose-speed-label" className="text-sm font-medium">{t('quality.speed')}</span>
@@ -658,8 +661,9 @@ function QualityPicker({ config }: { config: PublicConfig | undefined }) {
             >
               <span className="flex w-full flex-wrap items-baseline gap-x-2">
                 <span className="text-sm font-medium">{presetLabel(key)}</span>
-                <span className="ms-auto text-xs font-normal text-muted-foreground tabular-nums">{timeText(minutesFor(key))}</span>
+                <span className="ms-auto text-xs font-normal text-muted-foreground tabular-nums">{timeFor(key)}</span>
               </span>
+              {key === 'sharp_plus' && <span className="text-xs font-semibold text-primary">{t('quality.upTo25')}</span>}
               {desc ? <span className="text-2xs font-normal text-muted-foreground">{t(desc)}</span> : null}
             </ToggleGroupItem>
           )

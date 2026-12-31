@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Protocol, runtime_checkable
 
+from ..controls import SHARP_PLUS_SECONDS
+
 log = logging.getLogger(__name__)
 
 # A reference travels to the GPU through RunPod's proxy, which one morning moved
@@ -184,7 +186,7 @@ OVERLAP_FRAMES = 22
 
 # A voice track longer than the longest clip is dead weight on the way to the GPU;
 # the guide trims to the clip anyway.
-MAX_GUIDE_AUDIO_SECONDS = 16
+MAX_GUIDE_AUDIO_SECONDS = SHARP_PLUS_SECONDS
 GUIDE_AUDIO_RATE = 48000
 
 # What `audio_track_bytes` is willing to be handed. It lives here rather than in
