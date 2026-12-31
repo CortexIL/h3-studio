@@ -1050,9 +1050,11 @@ class Orchestrator:
             return
         # Guarded on 'running' so a job cancelled mid-render is not resurrected
         # by its own failure.
-        exhausted = job.get("sequence_done") is not None and any(
-            msg in error.lower() for msg in ("out of memory", "vram grow failed", "outofmemoryerror",
-                                              "cuda_error_out_of_memory"))
+        # Long clips need the same memory every time, so another try only costs money.
+        long_clip = job.get("sequence_done") is not None or job.get("preset") == "sharp_plus"
+        exhausted = long_clip and any(
+            msg in error.lower() for msg in ("out of memory", "exceed allowed memory", "vram grow failed",
+                                              "outofmemoryerror", "cuda_error_out_of_memory"))
         if job.get("attempts", 0) < MAX_ATTEMPTS and not exhausted:
             await jobs.update_if(job["id"], "running", status="queued", error=error,
                                  remote_id=None)

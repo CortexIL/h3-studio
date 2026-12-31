@@ -25,8 +25,8 @@ import httpx
 
 from ..config import Config
 from ..workflows import ADDON_NODES, SAGE_NODE, build_workflow, normalize_models
-from . import JobResult, PodStatus, StatusCallback, h3_weights
-from .weight_plan import optional_files, worker_manifest
+from . import JobResult, PodStatus, StatusCallback, global_cache, h3_weights
+from .weight_plan import cache_manifest, optional_files, worker_manifest
 from .comfy import ComfyClient, ComfyError, ipv4_transport
 
 
@@ -75,32 +75,22 @@ FALLBACK_RATES = {
 DISK_USD_PER_GB_HOUR = 0.10 / 730
 
 
-# Host CUDA versions, newest first: REST v1's enum, which v2 no longer has (it
-# matches any `major.minor` exactly). A host is acceptable only if its driver
-# supports at least the CUDA version the image's PyTorch was built against.
-CUDA_VERSIONS = ["13.0", "12.9", "12.8", "12.7", "12.6", "12.5",
-                 "12.4", "12.3", "12.2", "12.1", "12.0", "11.8"]
-
-
-def _blackwell(gpu: str) -> bool:
-    return "5090" in gpu or "Blackwell" in gpu
-
-
-def allowed_cuda_for(image: str) -> list[str]:
-    """Which host CUDA versions can run this image.
+def min_cuda_for(image: str) -> str:
+    """The oldest host CUDA version that can run this image: the one its PyTorch was
+    built against. "" when the tag does not say.
 
     Left unset, RunPod will happily place the pod on a machine whose driver is too
     old for the image's torch build - which is exactly what happened: a cu130 image
     landed on a driver supporting only 12.4, and ComfyUI died on import with
     "The NVIDIA driver on your system is too old". Nothing in the pod request said
     otherwise, so RunPod was not at fault.
+
+    A floor and not a list, because a list matches exactly: on 2026-11-07 every free
+    5090 and RTX PRO 6000 ran CUDA 13.2, the list stopped at 13.0, and no pod could
+    start.
     """
-    match = re.search(r"cuda(\d+)\.(\d+)", image)
-    if not match:
-        return []                      # unknown image naming: do not over-constrain
-    needed = (int(match.group(1)), int(match.group(2)))
-    return [v for v in CUDA_VERSIONS
-            if tuple(int(p) for p in v.split(".")) >= needed]
+    match = re.search(r"cuda(\d+\.\d+)", image)
+    return match.group(1) if match else ""
 
 
 # Headroom above the models themselves: ComfyUI, torch, the CUDA context and the
@@ -118,9 +108,10 @@ RAM_HEADROOM_GB = 16
 # short. After that no clip of 6 seconds or more rendered on a 5090, with the
 # native allocator (11-27) or 6 GB more reserve (12-09) either: on 12-09 a
 # 7-second clip asked for 2.95 GiB with 2.57 GiB free.
-# So this is the November setting again. A clip over 10 seconds needs the PRO
-# 6000's 96 GB. Every flag here has to exist in the image's ComfyUI (v0.35.0): an
-# unknown flag stops ComfyUI from starting at all.
+# So this is the November setting again. All of the above ran without
+# comfy-kitchen's CUDA kernels, on the cuda12.8 image (see RunpodCfg.image). Every
+# flag here has to exist in the image's ComfyUI (v0.35.0): an unknown flag stops
+# ComfyUI from starting at all.
 COMFY_MEMORY_FLAGS = "--vram-headroom 8"
 
 
@@ -182,6 +173,8 @@ class CreatePace:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
         self.no_capacity_until = 0.0
+        # Only the first accepted create may fill the cache. Siblings only read.
+        self.cache_writer_started = False
 
 
 def make_http(api_key: str) -> httpx.AsyncClient:
@@ -228,7 +221,24 @@ socketserver.TCPServer(("0.0.0.0", {COMFY_PORT}), H).serve_forever()
 """
 
 
-def _bootstrap_cmd(cfg: Config) -> list[str]:
+def _cache_setup(plan: dict, stage: str) -> list[str]:
+    # The worker image has Python, not the H3 package. Keep the helper on the
+    # container disk and keep all control data out of shared storage.
+    source = Path(__file__).with_name("global_cache.py").read_text(encoding="utf-8")
+    return [
+        'cat > /tmp/h3_cache.py <<\'H3CACHE\'',
+        source.rstrip(),
+        'import sys',
+        f'run(sys.argv[1], {plan!r}, Path({stage!r}), Path(MOUNT), '
+        f'Path("/tmp/h3_cache_hits.json"), Path({STATUS_FILE!r}))',
+        'H3CACHE',
+        'note "checking Global Volume for H3 models"',
+        'timeout -k 10s 360s python3 /tmp/h3_cache.py restore '
+        '|| note "cache read interrupted, fetching missing files from Hugging Face"',
+    ]
+
+
+def _bootstrap_cmd(cfg: Config, *, allow_seed: bool = True) -> list[str]:
     """Download the weights, then hand over to the image's own start script.
 
     Used as `entrypoint`, not `cmd` or `args`. The image declares
@@ -240,8 +250,8 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
     instead of exiting, because a container that dies is reported by RunPod exactly
     like one that is still working - the failure has to stay visible to be fixed.
 
-    Weights are re-downloaded each session rather than kept on a network volume:
-    a few cents of transfer against ~$10/month for a disk billed even while off.
+    An optional Global Volume supplies verified copies of core weights.
+    Workflows, optional model downloads and credentials stay off this mount.
     """
     stage = "/workspace/h3models"
     lines = [
@@ -268,8 +278,7 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         'DL=""',
         'command -v hf >/dev/null 2>&1 && DL=hf',
         '[ -z "$DL" ] && command -v huggingface-cli >/dev/null 2>&1 && DL=huggingface-cli',
-        '[ -z "$DL" ] && die "no huggingface downloader available"',
-        'export H3_WEIGHT_CLI="$(command -v "$DL")"',
+        'if [ -n "$DL" ]; then export H3_WEIGHT_CLI="$(command -v "$DL")"; fi',
         "",
         f"mkdir -p {stage}",
     ]
@@ -301,6 +310,10 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         'mkdir -p ' + ' '.join(shlex.quote(f"{stage}/{k}") for k in sorted(kinds))
         + ' || die "could not create H3 model folders"',
     ]
+    plan = cache_manifest(cfg.weights) if cfg.runpod.global_volume_id else {}
+    lines += ['H3_WEIGHTS_START=$SECONDS', 'H3_FETCHES=0']
+    if plan:
+        lines += _cache_setup(plan, stage)
     for i, f in enumerate(startup, 1):
         repo, src = shlex.quote(f.repo or cfg.weights.repo), shlex.quote(f.path or f.src)
         name = f.src.rsplit("/", 1)[-1]
@@ -312,6 +325,12 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
         # The repo's top-level folders already match ComfyUI's own names, so unpacking
         # at the root lines everything up by itself.
         expect = int((f.gb or 0) * 1e9 * 0.98)   # allow for GB vs GiB reporting
+        size_check = f"-ge {expect}"
+        revision = ""
+        if f.src in plan:
+            exact, _, pin = plan[f.src]
+            size_check = f"-eq {exact}"
+            revision = f" --revision {pin}"
         target = f'{stage}/{f.src}'
         # A file that sits elsewhere in its repo is moved into the ComfyUI folder
         # it belongs in, so the presence check above finds it next boot.
@@ -321,14 +340,23 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
                  f'|| die "download failed: {name}"'] if f.path and f.path != f.src else [])
         lines += [
             f'if [ -f "{target}" ] && [ "$(stat -c%s "{target}" 2>/dev/null || echo 0)" '
-            f'-ge {expect} ]; then',
+            f'{size_check} ]; then',
             f'  note "already present {i}/{total}: {name}"',
             'else',
+            '  if [ -z "$DL" ]; then die "no huggingface downloader available"; fi',
+            '  H3_FETCHES=$((H3_FETCHES + 1))',
             f'  note "downloading {i}/{total}: {name}"',
-            f'  $DL download {repo} {src} --local-dir "{stage}" '
+            f'  $DL download {repo} {src} --local-dir "{stage}"{revision} '
             f'|| die "download failed: {name}"',
             *move,
             'fi',
+        ]
+    lines.append('echo "[h3studio] core hf_files=$H3_FETCHES seconds=$((SECONDS-H3_WEIGHTS_START))"')
+    if plan and cfg.runpod.global_volume_seed and allow_seed:
+        lines += [
+            'note "saving verified H3 models to Global Volume"',
+            'timeout -k 10s 600s python3 /tmp/h3_cache.py seed '
+            '|| note "cache fill interrupted, continuing with local models"',
         ]
 
     # extra_model_paths.yaml is ComfyUI's supported way to use models stored outside
@@ -439,6 +467,7 @@ class RunpodBackend:
         self._claimed: set[str] = claimed if claimed is not None else set()
         self.__pod_id: str | None = None
         self._started_at: float | None = None
+        self._boot_sample: tuple[float, str, str] | None = None
         # What pods this backend has let go of since its last shutdown cost.
         self._spent: float = 0.0
         self._rate_per_hour: float = 0.0
@@ -466,6 +495,7 @@ class RunpodBackend:
     @_pod_id.setter
     def _pod_id(self, value: str | None) -> None:
         if self.__pod_id != value:
+            self._boot_sample = None
             self._features = None
             self._installed.clear()
             self._preparations.clear()
@@ -718,6 +748,13 @@ class RunpodBackend:
             # started.
             publish(st)
             if st.state == "ready":
+                # Only count new creates. Reusing an existing worker must not
+                # show up as a zero-second cold start.
+                if self._boot_sample:
+                    start, mode, region = self._boot_sample
+                    self._boot_sample = None
+                    log.info("H3 boot ready cache=%s gpu=%s datacenter=%s seconds=%.2f",
+                             mode, self._gpu_used, region, time.monotonic() - start)
                 return st
             if self._pod_id is None:
                 # It vanished while we were waiting for it to boot. Make one
@@ -770,16 +807,11 @@ class RunpodBackend:
             "count": 1,
             "minRamPerGpu": rp.min_ram_gb or min_ram_for(self.cfg),
         }
-        cuda = rp.allowed_cuda_versions or allowed_cuda_for(rp.image)
-        # A Blackwell card needs driver 570+, so every host with one already has
-        # CUDA 12.8 or newer. For an image that needs no more, the list would only
-        # shut out hosts newer than it can name: on 2026-11-07 every free 5090 and
-        # RTX PRO 6000 ran CUDA 13.2, past the 13.0 that RunPod's v1 schema stops at,
-        # and no pod could start.
-        if "12.8" in cuda and not rp.allowed_cuda_versions and _blackwell(gpu):
-            cuda = []
-        if cuda:
-            card["allowedCudaVersions"] = cuda
+        # v2 refuses the two together with a 400.
+        if rp.allowed_cuda_versions:
+            card["allowedCudaVersions"] = rp.allowed_cuda_versions
+        elif floor := min_cuda_for(rp.image):
+            card["minCudaVersion"] = floor
         body: dict[str, Any] = {
             # Unique per attempt, not just per second: `_claim_stray` finds a pod a
             # failed create left behind by matching this name exactly, and two
@@ -788,16 +820,18 @@ class RunpodBackend:
             "image": rp.image,
             "gpu": card,
             "cloud": cloud or rp.cloud_type,
-            # No `mounts`, so no pod volume. v1 attached 20GB at /workspace unless
-            # told not to, which would both mask a ComfyUI installed there and be far
-            # too small for tens of GB of weights. The container disk holds everything.
+            # Even with a Global Volume we stage the models on the container disk.
             "disk": rp.container_disk_gb,
             "ports": [f"{COMFY_PORT}/http", "22/tcp"],
-            "entrypoint": _bootstrap_cmd(self.cfg),
+            "entrypoint": _bootstrap_cmd(self.cfg, allow_seed=not self._pace.cache_writer_started),
         }
         if rp.network_volume_id:
             body["mounts"] = {"network": [{"volumeId": rp.network_volume_id,
                                            "path": "/workspace"}]}
+        if rp.global_volume_id:
+            body.setdefault("mounts", {})["global"] = [
+                {"volumeId": rp.global_volume_id, "path": global_cache.MOUNT}
+            ]
         if rp.data_center_ids:
             body["dataCenterIds"] = rp.data_center_ids
         return body
@@ -811,6 +845,8 @@ class RunpodBackend:
                     "moment ago and none was free. This is availability, not "
                     "configuration - it usually clears within the hour.")
             await self._create_now()
+            if self.cfg.runpod.global_volume_id and self.cfg.runpod.global_volume_seed:
+                self._pace.cache_writer_started = True
 
     async def _create_now(self) -> None:
         """Take the first card on any cloud, then the first other card with
@@ -837,6 +873,7 @@ class RunpodBackend:
         for gpu, cloud in attempts:
             body = self.build_create_body(gpu, cloud)
             name = str(body["name"])
+            start = time.monotonic()
             try:
                 pod = await self._api("POST", "/pods", json=body)
             except RunpodError as e:
@@ -861,6 +898,10 @@ class RunpodBackend:
                 tried.append(f"{gpu} on {cloud}")
                 continue
             self._pod_id = pod.get("id")
+            mode = "off"
+            if rp.global_volume_id:
+                mode = "seed" if rp.global_volume_seed and not self._pace.cache_writer_started else "read"
+            self._boot_sample = (start, mode, str(pod.get("dataCenterId") or "unknown"))
             self._started_at = time.time()
             self._gpu_used = gpu
             self._rate_per_hour = float(pod.get("cost") or FALLBACK_RATES.get(gpu, 1.0))

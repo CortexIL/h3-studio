@@ -70,6 +70,11 @@ first clip that needs them on each pod. The queue waits for all requested files
 before it submits the render. A different pod may need its own copy. Timing
 depends on the connection and the image setup.
 
+An optional [RunPod Global Volume cache](docs/global-volume.md) lets new pods
+reuse those seven core models. It is off by default. A full cache skips the
+model downloads from Hugging Face. Each pod still reads and verifies about
+59 GB from the volume before starting ComfyUI.
+
 Sharp+ uses the H3 memory node. H3 registers its own node directory before
 ComfyUI starts, even on first boot. A failed lookup triggers a check against
 the full node list. If the patch is missing, Sharp+ reports the missing node

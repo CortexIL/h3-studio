@@ -248,6 +248,10 @@ def _check_fields(spec: dict, schema: dict, body: dict, at: str = "") -> list[st
             bad.append(f"{at}{key}: {value!r} is not one of {field['enum']}")
         elif isinstance(value, dict):
             bad += _check_fields(spec, field, value, f"{at}{key}.")
+        elif isinstance(value, list) and "items" in field:
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    bad += _check_fields(spec, field["items"], item, f"{at}{key}[{index}].")
     return bad
 
 
@@ -274,10 +278,11 @@ async def check_image(cfg: config_mod.Config) -> None:
         return
     if r.status_code == 200:
         line(OK, f"container image exists: {ref}")
-        from .backends.runpod_pod import allowed_cuda_for
-        allowed = cfg.runpod.allowed_cuda_versions or allowed_cuda_for(ref)
+        from .backends.runpod_pod import min_cuda_for
+        floor = min_cuda_for(ref)
+        allowed = ", ".join(cfg.runpod.allowed_cuda_versions) or floor and f"{floor} or newer"
         if allowed:
-            line(OK, f"will only accept hosts with CUDA {', '.join(allowed)} "
+            line(OK, f"will only accept hosts with CUDA {allowed} "
                      f"(an unset constraint once put this on a 12.4 driver, where "
                      f"ComfyUI died on import)")
         else:
@@ -332,10 +337,14 @@ def check_config(cfg: config_mod.Config) -> bool:
                  f"(~{cfg.weights.startup_gb_hint():.0f}GB), "
                  f"~{cfg.weights.total_gb_hint():.0f}GB with all optional models")
 
+    if cfg.runpod.global_volume_id:
+        mode = "read and populate (use a single worker)" if cfg.runpod.global_volume_seed else "read only"
+        line(OK, f"Global Volume cache for verified core models: {mode}. "
+                 "Cache misses use Hugging Face. Storage requests may incur charges.")
     if cfg.runpod.network_volume_id:
         line(WARN, "network volume set: faster boots, but it bills ~$0.07/GB/month "
                    "even while the pod is off. Only worth it if you generate most days.")
-    else:
+    elif not cfg.runpod.global_volume_id:
         from .estimate import startup_minutes
         mins = startup_minutes(cfg)
         line(OK, f"no network volume - startup weights re-download each session "

@@ -206,11 +206,17 @@ class RunpodCfg(BaseModel):
     # /start.sh still appends /workspace/runpod-slim/comfyui_args.txt to
     # `--listen 0.0.0.0 --port 8188 --enable-cors-header`. Images built after
     # 2026-11-17 put a password on ComfyUI, which this app does not send.
-    image: str = "runpod/comfyui:1.4.0-comfyuiv0.35.0-cuda12.8"
-    # Empty = derived from the image tag. Only override if you know a specific
-    # host driver works; leaving it unset entirely lets RunPod place the pod on a
-    # machine whose driver is older than the image's torch build, which fails at
-    # import.
+    # CUDA 13.0 and not 12.8: ComfyUI turns comfy-kitchen's CUDA kernels off when
+    # torch is built for anything older (comfy/quant_ops.py). The INT8 layers then
+    # run in plain PyTorch, which writes every output as int32 first, and Sharp+
+    # has no sparse kernel and attends to everything. By calculation 25 seconds
+    # need about 47 GiB that way and 19 GiB with the kernels; on 2026-12-31 every
+    # Sharp+ clip of 18 to 25 seconds ran out of memory on a 5090. Same ComfyUI
+    # and torch 2.10.0 in both images.
+    image: str = "runpod/comfyui:1.4.0-comfyuiv0.35.0-cuda13.0"
+    # Empty = any host at or above the CUDA version in the image tag. Only override
+    # if you know a specific host driver works: on a driver older than the image's
+    # torch build ComfyUI fails at import.
     allowed_cuda_versions: list[str] = Field(default_factory=list)
     # 0 = derive from the weight sizes. RunPod defaults this to 8GB, which is far
     # below what staging a 27GB checkpoint through RAM needs.
@@ -219,6 +225,8 @@ class RunpodCfg(BaseModel):
     # the image, temporary files and outputs. Keep the full disk allocation.
     container_disk_gb: int = 180
     network_volume_id: str = ""
+    global_volume_id: str = ""
+    global_volume_seed: bool = False
     data_center_ids: list[str] = Field(default_factory=list)
     # A HuggingFace read token for the weight download. Without one the pod
     # downloads anonymously and HF says so in the log: "You are sending
@@ -427,6 +435,8 @@ class Config(BaseModel):
     def from_settings(cls, s: Any) -> "Config":
         cfg = cls()
         cfg.runpod.api_key = s.runpod_api_key
+        cfg.runpod.global_volume_id = s.runpod_global_volume_id
+        cfg.runpod.global_volume_seed = s.runpod_global_volume_seed
         cfg.pod.policy = s.pod_policy
         cfg.budget.session_limit_usd = s.budget_session_limit_usd
         cfg.mock = s.mock

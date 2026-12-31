@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app import orchestrator
 from app.backends.runpod_pod import RunpodBackend, _bootstrap_cmd
 from app.config import Config
 from app.workflows import ADDON_NODES, WorkflowError, build_workflow
@@ -140,3 +141,29 @@ def test_failure_or_cancellation_restores_the_original_settings(patch, error):
     assert prefetch.args is original
     assert not prefetch.args.disable_comfy_compiler
     assert prefetch.args.disable_cuda_graphs
+
+
+OOM = ("rendering failed: SamplerCustomAdvanced: Allocation on device 0 would exceed "
+       "allowed memory. (out of memory)\nCurrently allocated     : 29.77 GiB")
+
+
+@pytest.mark.parametrize("job,error,status", [
+    ({"preset": "sharp_plus"}, OOM, "failed"),
+    ({"preset": "sharp_plus"}, OOM[:OOM.index(" (out")], "failed"),     # cut short
+    ({"preset": "sharp_plus"}, "polling kept failing: ReadTimeout", "queued"),
+    ({"preset": "sharp"}, OOM, "queued"),
+    ({"preset": "sharp", "sequence_done": 1}, OOM, "failed"),
+])
+async def test_sharp_plus_is_not_tried_again_after_running_out_of_memory(monkeypatch, job, error, status):
+    """The same clip needs the same memory every time. On 2026-12-31 each of seven
+    clips failed three times over."""
+    saved = {}
+
+    async def update_if(job_id, expected, **fields):
+        saved.update(fields)
+        return True
+
+    monkeypatch.setattr(orchestrator.jobs, "update_if", update_if)
+    orch = orchestrator.Orchestrator.__new__(orchestrator.Orchestrator)
+    await orch._fail_or_retry({"id": "clip", "attempts": 1, **job}, error)
+    assert saved["status"] == status
