@@ -16,6 +16,7 @@ import re
 import shlex
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -335,7 +336,15 @@ def _bootstrap_cmd(cfg: Config) -> list[str]:
             'fi',
         ]
 
+    # Sharp+ and regular jobs can share a worker. Install a model wrapper,
+    # never set --disable-comfy-compiler on the pod's global launch command.
+    memory_node = Path(__file__).with_name("h3_sharp_memory.py").read_text(encoding="utf-8")
     lines += [
+        'if [ -n "$CN" ]; then',
+        '  cat > "$CN/h3_sharp_memory.py" <<\'H3MEMORY\'',
+        memory_node.rstrip(),
+        'H3MEMORY',
+        'fi',
         "",
         f"cat > {stage}/paths.yaml <<'H3YAML'\n{paths_yaml}\nH3YAML",
         # The image reads this file and appends it to ComfyUI's own arguments, which

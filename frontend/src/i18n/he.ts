@@ -1090,7 +1090,7 @@ export const he: Record<Key, string> = {
   'lab.sharpPair': 'בחירת Sharp ו־\u2066Sharp+\u2069',
   'lab.sharpPairHint': '13 שניות לכל קליפ · עם סאונד · אותו Seed',
   'lab.v.sharpPlus': 'Sharp+',
-  'lab.v.sharpPlusWhat': 'האצה ניסיונית של Sharp עם אותם שישה צעדים. כדאי להשוות את התנועה והסאונד.',
+  'lab.v.sharpPlusWhat': 'האצה ניסיונית עם חיסכון בזיכרון ואותם שישה צעדים כמו ב־Sharp. נדרש שרת שהופעל אחרי העדכון.',
   'lab.elapsed': 'מתחילת העיבוד עד לסיום · {time}',
   'lab.v.vdn': 'VDN',
   'lab.v.vdnWhat': 'דרך מהירה יותר לעשות כל שלב של הקליפ. אמור להיראות בערך כמו מאוזן, בפחות זמן.',

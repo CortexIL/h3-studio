@@ -707,8 +707,11 @@ def build_workflow(job: dict[str, Any], cfg: Any,
         if addon == "sol":
             if mode not in ("i2v", "t2v"):
                 raise WorkflowError("Sharp+ supports text or a single start image")
+            if "sol_memory" not in features:
+                raise WorkflowError(
+                    "Sharp+ needs the H3 memory patch. Use a new pod after current jobs finish.")
             if not _apply_sol(graph):
-                raise WorkflowError("Sharp+ could not attach BlockSparseAttention")
+                raise WorkflowError("Sharp+ could not attach sparse attention and its memory patch")
         if addon == "vdn":
             if mode == "r2v":
                 raise WorkflowError("VDN is not made for the References model")
@@ -746,7 +749,7 @@ VDN_NODE_ID = "h3_vdn"
 # The class each add-on needs on the pod; the pod reports a feature once
 # ComfyUI lists the class.
 ADDON_NODES = {"vdn": "ApplyVDNH3", "regen": "OpenH3RegenLora",
-               "sol": "BlockSparseAttention"}
+               "sol": "BlockSparseAttention", "sol_memory": "H3SharpPlusMemory"}
 
 
 def _apply_sol(graph: dict[str, Any]) -> bool:
@@ -755,7 +758,7 @@ def _apply_sol(graph: dict[str, Any]) -> bool:
     Leave the opening, boundary layers and short sequences dense. Sol is
     approximate even with the original LoRA and audio decoder unchanged.
     """
-    return _splice_model_patch(graph, "h3_sol", {
+    if not _splice_model_patch(graph, "h3_sol", {
         "class_type": ADDON_NODES["sol"],
         "_meta": {"title": "Sharp+ · Sol attention"},
         "inputs": {"selection": "sol-attn", "selection.tau": 1.0,
@@ -763,6 +766,12 @@ def _apply_sol(graph: dict[str, Any]) -> bool:
                    "dense_blocks": "0, 1, 47-49", "min_tokens": 12288,
                    "extra_tokens": 256, "sink_conditioning": "exact_kv_and_rows",
                    "verbose": True},
+    }):
+        return False
+    return _splice_model_patch(graph, "h3_sol_memory", {
+        "class_type": ADDON_NODES["sol_memory"],
+        "_meta": {"title": "Sharp+ · lower sampling memory"},
+        "inputs": {},
     })
 
 
@@ -804,7 +813,7 @@ SAGE_NODE = "PathchSageAttentionKJ"
 
 def _model_source(graph: dict[str, Any]) -> str | None:
     """The node the sampler's consumers currently read their model from."""
-    for candidate in (VDN_NODE_ID, SHIFT_NODE_ID, LORA_NODE_ID):
+    for candidate in ("h3_sol", VDN_NODE_ID, SHIFT_NODE_ID, LORA_NODE_ID):
         if candidate in graph:
             return candidate
     return next((nid for nid, n in graph.items()
