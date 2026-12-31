@@ -93,7 +93,7 @@ def _job(raw: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any] | None
         "height": height,
         "prompt": prompt[:2000],
         "label": label[:MAX_LABEL] or None,
-        "seconds": _clamp_int(merged.get("seconds"), 4, 15, 10),
+        "seconds": _clamp_int(merged.get("seconds"), 4, controls.max_clip_seconds(preset), 10),
         "takes": _clamp_int(merged.get("takes") or merged.get("count"), 1, 10, 1),
         "mode": mode if mode in MODES else None,
         "preset": preset or None,

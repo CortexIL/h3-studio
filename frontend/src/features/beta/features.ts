@@ -57,7 +57,7 @@ export const BETA_FEATURES: BetaFeature[] = [
     title: 'Several shots in one clip',
     status: 'available',
     where: 'Studio → Describe the clip → Several shots',
-    summary: 'One clip that cuts between different shots, up to 15 seconds, like a short edited scene.',
+    summary: 'One clip that cuts between shots, up to 25 seconds with Sharp+ or 15 seconds with other qualities.',
     why: 'Instead of one continuous take, the clip can jump between shots: a wide view, then a close-up, then something else. The place, the look and the soundtrack stay the same across the cuts.',
     howTo: [
       'Above the description box choose "Several shots". Each card is one shot, and the first one starts from your image.',

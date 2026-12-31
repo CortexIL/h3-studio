@@ -23,7 +23,7 @@ from ..sinks import (AUDIO_SUFFIXES, audio_track_bytes, clip_names,
                      reference_video_bytes, tail_clip_bytes)
 from ..auth import current_user, is_developer
 from ..store import jobs as jobs_store
-from .jobs import _target_project, save_start_frame
+from .jobs import _target_project, check_clip_preset, save_start_frame
 from .projects import project_scope
 
 router = APIRouter(prefix="/api", tags=["media"],
@@ -340,6 +340,7 @@ async def upload_batch(request: Request, file: UploadFile = File(...),
                 missing.append(ref_name)
         preset = _batch_preset(name, job["preset"], cfg, is_developer(user))
         mode = batch.without_picture(job["mode"] or cfg.generation.default_mode, refs)
+        check_clip_preset(preset, mode, refs)
         plans.append((job, refs, preset, mode, _batch_audio(name, job, mode, audios)))
 
     # Resolved in full before anything is queued: a batch that names a track it

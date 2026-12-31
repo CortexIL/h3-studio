@@ -290,7 +290,7 @@ class Preset(BaseModel):
 
 
 def _sharp() -> Preset:
-    """Both Lab variants start with the studio's exact sampler and weights."""
+    """Sharp and Sharp+ share the same sampler, weights and audio settings."""
     return Preset(width=1344, height=768, steps=6, lora=SHARP_LORA, lora_strength=0.9,
                   shift_video=8.0, shift_audio=3.0)
 
@@ -333,9 +333,7 @@ class GenerationCfg(BaseModel):
             # at 6 steps. Its author's settings: strength 0.8-1.15, shift 8/3,
             # euler/simple. Not yet checked on a GPU here.
             "sharp": _sharp(),
-            "sharp_plus": _sharp().model_copy(update={
-                "addon": "sol", "hidden": True, "lab": True,
-            }),
+            "sharp_plus": _sharp().model_copy(update={"addon": "sol"}),
             # 2.7x the trained canvas. The nodes accept it, but it is not native,
             # so it left the picker; the reliable 1080p is an enlargement pass.
             "hd1080": Preset(width=1920, height=1088, steps=30, hidden=True),

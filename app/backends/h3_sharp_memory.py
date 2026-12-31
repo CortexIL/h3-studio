@@ -45,7 +45,7 @@ class H3SharpPlusMemory:
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
-    CATEGORY = "H3/Lab"
+    CATEGORY = "H3"
 
     def patch(self, model):
         result = model.clone()

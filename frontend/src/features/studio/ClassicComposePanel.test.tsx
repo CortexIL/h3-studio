@@ -57,6 +57,15 @@ test('the request carries only what the panel shows, whatever the draft still ho
   expect(sent).toEqual({ prompts: 'a boat on a lake', split: 'single', seconds: 10, preset: 'turbo', mode: 'i2v', count: 1, keep_audio: true, ref_images: [] })
 })
 
+test('classic can also make a 25 second Sharp+ clip', async () => {
+  useCompose.setState({ preset: 'sharp_plus', mode: 't2v', seconds: 24 })
+  renderWithProviders(<ClassicComposePanel />)
+  const more = await screen.findByRole('button', { name: 'Increase seconds' })
+  await userEvent.click(more)
+  expect(more).toBeDisabled()
+  expect(classicPayload(useCompose.getState())).toMatchObject({ seconds: 25, preset: 'sharp_plus' })
+})
+
 test('classicPayload never leaks the beta fields', () => {
   const s = draftOf({ ...useCompose.getState(), prompt: 'x', effects: ['dark_magic'], sound: 's', steps: 8, seed: 1 })
   const body = classicPayload(s)
@@ -107,7 +116,7 @@ test.each(['studio', 'classic'] as const)('the %s video type switch keeps the dr
   expect(useCompose.getState().sequence).toBeNull()
 })
 
-test('classic offers the same four qualities under the old names and keeps the chosen one', async () => {
+test('classic offers all studio qualities under the old names and keeps the chosen one', async () => {
   useLayout.setState({ layout: 'classic' })
   useCompose.setState({ preset: 'sharp' })
   renderWithProviders(<ClassicComposePanel />)
@@ -116,5 +125,5 @@ test('classic offers the same four qualities under the old names and keeps the c
   // The beta's qualities are no longer swapped out from under the draft.
   expect(trigger).toHaveTextContent('Sharp')
   expect(useCompose.getState().preset).toBe('sharp')
-  expect(CLASSIC_PRESET_ORDER).toEqual(['turbo', 'balanced', 'sharp', 'final'])
+  expect(CLASSIC_PRESET_ORDER).toEqual(['turbo', 'balanced', 'sharp', 'sharp_plus', 'final'])
 })

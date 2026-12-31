@@ -7,7 +7,7 @@ from app.estimate import minutes_per_clip
 def test_only_the_native_canvas_is_offered():
     cfg = Config()
     offered = {k for k, p in cfg.generation.presets.items() if not p.hidden}
-    assert offered == {"final", "turbo", "balanced", "sharp"}
+    assert offered == {"final", "turbo", "balanced", "sharp", "sharp_plus"}
     # Balanced places third of ~25 recipes in the blind arena; Quick trails it.
     assert cfg.generation.default_preset == "balanced"
     for key in offered:

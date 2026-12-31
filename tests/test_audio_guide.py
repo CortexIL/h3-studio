@@ -97,10 +97,10 @@ async def test_a_track_with_sound_off_is_refused(client, db):
 
 @needs_ffmpeg
 def test_any_audio_becomes_a_short_stereo_wav(tmp_path):
-    out = audio_track_bytes(_tone(tmp_path / "line.mp3"))
+    out = audio_track_bytes(_tone(tmp_path / "line.mp3", seconds=27))
     assert out is not None and out[:4] == b"RIFF"
-    # 16 s at 48 kHz stereo 16-bit, plus a header
-    assert 3_000_000 < len(out) < 3_200_000
+    # A full 25 s Sharp+ clip at 48 kHz stereo 16-bit, plus a header.
+    assert 4_800_000 <= len(out) < 4_801_000
 
 
 def test_junk_is_refused_loudly():

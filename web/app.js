@@ -73,7 +73,7 @@ async function refreshStatus() {
   // Defaults come from the server, not the markup, so the form and the API always
   // start from the same place.
   if (!$("preset").options.length && cfg.presets) {
-    const names = { draft: "Draft", final: "Final", turbo: "Turbo" };
+    const names = { draft: "Draft", final: "Final", turbo: "Turbo", sharp: "Sharp", sharp_plus: "Sharp+ (up to 25 s)" };
     $("preset").innerHTML = Object.entries(cfg.presets).map(([k, v]) =>
       `<option value="${esc(k)}"${k === cfg.default_preset ? " selected" : ""}>` +
       `${esc(names[k] || k)} ${v.width}×${v.height}</option>`).join("");
@@ -279,6 +279,15 @@ function payload() {
 
 let estTimer = null;
 function updateEstimate() {
+  const quality = $("preset");
+  const plus = quality.querySelector('option[value="sharp_plus"]');
+  if (plus) {
+    plus.disabled = plus.hidden = !["t2v", "i2v"].includes($("mode").value);
+    if (plus.disabled && quality.value === "sharp_plus") quality.value = "sharp";
+  }
+  const length = $("seconds");
+  length.max = quality.value === "sharp_plus" ? "25" : "15";
+  if (length.valueAsNumber > Number(length.max)) length.value = length.max;
   clearTimeout(estTimer);
   estTimer = setTimeout(async () => {
     const body = payload();
@@ -393,7 +402,7 @@ $("submit").addEventListener("click", async () => {
 
 $("clearCompose").addEventListener("click", clearCompose);
 
-["prompts", "seconds", "preset", "count"].forEach((id) =>
+["prompts", "seconds", "preset", "count", "mode"].forEach((id) =>
   $(id).addEventListener("input", updateEstimate));
 
 $("refInput").addEventListener("change", async (ev) => {

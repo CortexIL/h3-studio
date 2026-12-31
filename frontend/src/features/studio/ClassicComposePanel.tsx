@@ -19,7 +19,7 @@ import { cn } from '@/lib/utils'
 
 import { EstimateLine, ExtendSlot, FrameSlot, RefTiles } from './ComposePanel'
 import { BLOCK_KEY, CLASSIC_MODES, CLASSIC_PRESET_ORDER, classicBlockedBy, classicPayload } from './classic'
-import { SECONDS, TAKES, clipCount, draftOf, tilesUsedBy, useCompose } from './composeStore'
+import { SECONDS, TAKES, clipCount, draftOf, maxClipSeconds, supportsClipPreset, tilesUsedBy, useCompose } from './composeStore'
 import { CreateHeader } from './CreateHeader'
 import { useFilePaste, useReferenceUploads } from './useReferenceUploads'
 
@@ -89,7 +89,7 @@ export function ClassicComposePanel() {
   const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files')
 
   const presets = Object.entries(config?.presets ?? {})
-    .filter(([, p]) => !p.hidden)
+    .filter(([key, p]) => !p.hidden && supportsClipPreset(key, s.mode))
     .sort(([a], [b]) => (CLASSIC_PRESET_ORDER.indexOf(a) + 1 || 99) - (CLASSIC_PRESET_ORDER.indexOf(b) + 1 || 99))
   if (!presets.some(([key]) => key === s.preset)) presets.push([s.preset, config?.presets[s.preset] ?? null] as never)
 
@@ -214,8 +214,8 @@ export function ClassicComposePanel() {
 
         <div className="grid grid-cols-2 gap-3">
           <div className="grid gap-2">
-            <Label>{t('classic.seconds')}</Label>
-            <NumberStepper label={t('classic.seconds')} value={s.seconds} min={SECONDS.min} max={SECONDS.max} onChange={s.setSeconds} />
+            <Label>{t('classic.seconds')} <bdi className="text-xs text-muted-foreground">{SECONDS.min}–{maxClipSeconds(s.preset)}</bdi></Label>
+            <NumberStepper label={t('classic.seconds')} value={s.seconds} min={SECONDS.min} max={maxClipSeconds(s.preset)} onChange={s.setSeconds} />
           </div>
           <div className="grid gap-2">
             <Label>{t('classic.takes')}</Label>
@@ -231,6 +231,7 @@ export function ClassicComposePanel() {
                 {presets.map(([key, p]) => (
                   <SelectItem key={key} value={key}>
                     {t(`classic.preset.${key}` as Key)}
+                    {key === 'sharp_plus' && <span className="text-primary">{t('quality.upTo25')}</span>}
                     {p ? <span className="text-muted-foreground"> · {presetSize(p)}</span> : null}
                   </SelectItem>
                 ))}

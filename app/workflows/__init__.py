@@ -457,7 +457,7 @@ def assemble_prompt(job: dict[str, Any]) -> str:
     else:
         description = body if body.startswith("[Shot") else f"[Shot 1] {body}".rstrip()
         refs = job.get("ref_images") or []
-        seconds = float(max(4, min(15, int(job.get("seconds") or 10))))
+        seconds = float(controls.clip_seconds(job.get("preset"), job.get("seconds") or 10))
         parts = []
         if mode == "i2v" and refs:
             parts.append(I2VA_LINE)
@@ -649,7 +649,8 @@ def build_workflow(job: dict[str, Any], cfg: Any,
             "`python -m app.doctor --check-workflows` to see what the template exposes."
         )
 
-    seconds = max(4, min(15, int(job.get("seconds") or cfg.generation.default_seconds)))
+    seconds = controls.clip_seconds(job.get("preset") or cfg.generation.default_preset,
+                                    job.get("seconds") or cfg.generation.default_seconds)
     seed = job.get("seed")
     if seed is None:
         seed = random.randint(0, 2**31 - 1)

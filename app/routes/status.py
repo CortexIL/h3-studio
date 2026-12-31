@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from ..auth import current_user, is_developer
+from ..auth import current_user
 
 router = APIRouter(prefix="/api", tags=["status"])
 
@@ -16,11 +16,7 @@ async def status(request: Request,
     orch = request.app.state.orch
     cfg = request.app.state.cfg
     snap = await orch.snapshot_for(user["id"])
-    config = cfg.public()
-    if not is_developer(user):
-        config["presets"].pop("sharp_plus", None)
-        config["estimate"]["minutes_per_10s"].pop("sharp_plus", None)
-    return {**snap, "config": config,
+    return {**snap, "config": cfg.public(),
             "user": {"email": user["email"], "role": user["role"]}}
 
 

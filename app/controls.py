@@ -8,6 +8,18 @@ from __future__ import annotations
 
 from typing import Any
 
+SHARP_PLUS_SECONDS = 25
+
+
+def max_clip_seconds(preset: str | None) -> int:
+    """Limits for one generated clip. Continuous videos have their own take plan."""
+    return SHARP_PLUS_SECONDS if preset == "sharp_plus" else 15
+
+
+def clip_seconds(preset: str | None, seconds: int) -> int:
+    return max(4, min(max_clip_seconds(preset), int(seconds)))
+
+
 STEPS = (1, 60)
 SHIFT = (0.5, 40.0)
 SIZE = (256, 2048)

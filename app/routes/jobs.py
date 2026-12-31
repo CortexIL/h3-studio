@@ -220,6 +220,12 @@ def check_refs(mode: str, refs: list[str]) -> None:
         raise HTTPException(400, REF_ERRORS[mode])
 
 
+def check_clip_preset(preset: str, mode: str, refs: list[str]) -> None:
+    """Reject incompatible Sharp+ jobs before they reach a paid worker."""
+    if preset == "sharp_plus" and (mode not in ("t2v", "i2v") or len(refs) > 1):
+        raise HTTPException(400, "Sharp+ supports text or a single start image")
+
+
 def _direction(text: str | None) -> str | None:
     """A sound or music description, or None when the field was left empty."""
     cleaned = (text or "").strip()[:1000]
@@ -424,8 +430,9 @@ async def add_jobs(body: NewJobs, request: Request,
             raise HTTPException(400, "Opening frame unavailable. Choose the source again.")
     mode = without_picture(mode, refs)
     check_refs(mode, refs)
+    check_clip_preset(preset, mode, refs)
     seconds = (options[0] if options
-               else max(4, min(15, body.seconds or cfg.generation.default_seconds)))
+               else controls.clip_seconds(preset, body.seconds or cfg.generation.default_seconds))
     knobs = _controls(body)
     ref_videos, ref_audios = await _reference_media(user["id"], project_id, body, mode, refs)
     keyframes = await _keyframes(user["id"], project_id, body, seconds)
@@ -603,8 +610,6 @@ async def patch_job(job_id: str, body: JobPatch, request: Request,
         if not body.prompt.strip():
             raise HTTPException(400, "prompt cannot be empty")
         fields["prompt"] = body.prompt.strip()[:2000]
-    if body.seconds is not None:
-        fields["seconds"] = max(4, min(15, body.seconds))
     if body.preset is not None:
         if not cfg.generation.allows(body.preset, is_developer(user)):
             raise HTTPException(400, f"unknown preset {body.preset!r}")
@@ -619,9 +624,16 @@ async def patch_job(job_id: str, body: JobPatch, request: Request,
 
     # A patch may change the mode, the references, or only one of them, so this has
     # to judge the row as it will be afterwards rather than what arrived.
-    refs = fields.get("ref_images")
-    check_refs(fields.get("mode", job.get("mode")),
-               list(job.get("ref_images") or []) if refs is None else refs)
+    refs = fields.get("ref_images", list(job.get("ref_images") or []))
+    mode = fields.get("mode", job["mode"])
+    preset = fields.get("preset", job["preset"])
+    check_refs(mode, refs)
+    check_clip_preset(preset, mode, refs)
+    if body.seconds is not None or body.preset is not None:
+        seconds = controls.clip_seconds(preset, job["seconds"] if body.seconds is None else body.seconds)
+        if any(k["at"] >= seconds for k in job.get("keyframes") or []):
+            raise HTTPException(400, "A keyframe would be outside the new clip duration")
+        fields["seconds"] = seconds
 
     requeued = job["status"] in {"done", "failed", "cancelled"}
     if requeued:
@@ -848,6 +860,9 @@ async def estimate(body: NewJobs, request: Request) -> dict[str, Any]:
                 "continuity": style, "preset": quality,
                 "visible_frames": sequence.visible_frames(plan, target, style),
                 **estimate_batch(gpu, 1, opening, equivalent, cfg, max_pods=1)}
+    name = body.preset or cfg.generation.default_preset
+    check_clip_preset(name, body.mode or cfg.generation.default_mode, body.ref_images)
+    seconds = controls.clip_seconds(name, seconds)
     max_pods = await request.app.state.orch.max_pods()
     return {"clips": clips,
             **estimate_batch(gpu, clips, preset, seconds, cfg, max_pods=max_pods)}

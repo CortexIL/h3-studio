@@ -532,7 +532,7 @@ test('speeds are listed with their waiting time, hidden presets are not, and Qui
   renderWithProviders(<ComposePanel />)
   const list = await screen.findByRole('radiogroup', { name: 'Speed' })
   const names = (await within(list).findAllByRole('radio')).map((r) => r.textContent)
-  expect(names.map((n) => n?.split('about')[0])).toEqual(['Quick', 'Balanced', 'Sharp', 'Best'])
+  expect(names.map((n) => n?.split('about')[0])).toEqual(['Quick', 'Balanced', 'Sharp', 'Sharp+', 'Best'])
   expect(within(list).getByText('about 9 min for 10 s')).toBeInTheDocument()
   expect(within(list).getByText('about 17 min for 10 s')).toBeInTheDocument()
   expect(within(list).getByText('about 65 min for 10 s')).toBeInTheDocument()
@@ -542,6 +542,44 @@ test('speeds are listed with their waiting time, hidden presets are not, and Qui
   expect(await within(list).findByText('about 4 min for 5 s')).toBeInTheDocument()
   await userEvent.setup().click(within(list).getByRole('radio', { name: /^Best/ }))
   expect(useCompose.getState().preset).toBe('final')
+})
+
+test('Sharp+ accepts 25 s and sound in Studio, and switching back caps the clip at 15', async () => {
+  const user = userEvent.setup()
+  const sent: NewJobsBody[] = []
+  server.use(http.post('/api/jobs', async ({ request }) => {
+    sent.push(await request.json() as NewJobsBody)
+    return HttpResponse.json({ created: ['j1'], count: 1 })
+  }))
+  useCompose.setState({ prompt: 'A sailboat', mode: 't2v', preset: 'sharp', initialized: true })
+  renderWithProviders(<ComposePanel />)
+  await user.click(await screen.findByRole('radio', { name: /^Sharp\+/ }))
+  const length = screen.getByRole('textbox', { name: 'Length in seconds' })
+  await user.clear(length)
+  await user.type(length, '26{Enter}')
+  expect(length).toHaveValue('25')
+  expect(screen.getByRole('button', { name: 'Increase length in seconds' })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: 'Make the clip' }))
+  await waitFor(() => expect(sent[0]).toMatchObject({ seconds: 25, preset: 'sharp_plus', keep_audio: true }))
+  await user.click(screen.getByRole('radio', { name: /^Sharp(?!\+)/ }))
+  expect(length).toHaveValue('15')
+})
+
+test('Use again restores the full Sharp+ length and changing mode keeps the draft compatible', () => {
+  const state = useCompose.getState()
+  state.loadFromJob({ prompt: 'a fox', preset: 'sharp_plus', mode: 'i2v', seconds: 25, ref_images: [] })
+  expect(useCompose.getState().seconds).toBe(25)
+  state.setMode('r2v')
+  expect(useCompose.getState()).toMatchObject({ preset: 'sharp', seconds: 15, mode: 'r2v' })
+  state.setSeconds(25)
+  expect(useCompose.getState().seconds).toBe(15)
+})
+
+test('unsupported inputs do not offer Sharp+', async () => {
+  useCompose.setState({ initialized: true, mode: 'flf2v', preset: 'sharp' })
+  renderWithProviders(<ComposePanel />)
+  expect(await screen.findByRole('radio', { name: /^Sharp(?!\+)/ })).toBeInTheDocument()
+  expect(screen.queryByRole('radio', { name: /^Sharp\+/ })).toBeNull()
 })
 
 test('shapes are the native canvases; a shape sets the size and the time follows the pixels', async () => {
